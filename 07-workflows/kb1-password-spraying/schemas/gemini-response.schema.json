@@ -1,0 +1,98 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "classification": {
+      "enum": [
+        "true_positive",
+        "false_positive",
+        "suspicious",
+        "insufficient_data"
+      ],
+      "type": "string"
+    },
+    "confidence": {
+      "maximum": 1,
+      "minimum": 0,
+      "type": "number"
+    },
+    "evidence": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "mitre": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "technique_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "technique_id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "recommended_actions": {
+      "items": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "requires_approval": {
+            "type": "boolean"
+          },
+          "risk": {
+            "enum": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "risk",
+          "requires_approval",
+          "reason"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "severity": {
+      "enum": [
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ],
+      "type": "string"
+    },
+    "summary": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "summary",
+    "classification",
+    "confidence",
+    "severity",
+    "evidence",
+    "mitre",
+    "recommended_actions"
+  ],
+  "type": "object"
+}

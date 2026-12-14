@@ -1,0 +1,181 @@
+{
+  "name": "kb3_response_ledger",
+  "columns": [
+    {
+      "name": "record_key",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": true
+    },
+    {
+      "name": "record_type",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "status",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "request_id",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "case_id",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "source_ip",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "action",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "reason",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "firewall",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "firewall_table",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "destination",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "requester_id",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "authorization_id",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "owner_execution",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "requested_at",
+      "type": "TIMESTAMPTZ",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "expires_at",
+      "type": "TIMESTAMPTZ",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "completed_at",
+      "type": "TIMESTAMPTZ",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "plan",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "authorization",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "ownership",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "verification",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    }
+  ],
+  "indexes": [
+    {
+      "columns": [
+        "record_key"
+      ],
+      "unique": true
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "result": {
+    "event_time": "2026-01-01T00:00:00Z",
+    "alert_id": "example-kb1-001",
+    "detection_id": "LAB-T1110.003",
+    "rule_name": "Password Spraying - SMB Domain",
+    "severity": "high",
+    "mitre_technique": "T1110.003",
+    "src_ip": "198.51.100.143",
+    "host": "DC-LAB-EXAMPLE",
+    "failure_count": "55",
+    "success_count": "0",
+    "unique_users": "10",
+    "attempted_users": "example-user-01, example-user-02, example-user-03, example-user-04, example-user-05, example-user-06, example-user-07, example-user-08, example-user-09, example-user-10"
+  }
+}

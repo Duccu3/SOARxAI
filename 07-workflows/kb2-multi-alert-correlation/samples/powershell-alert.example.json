@@ -1,0 +1,16 @@
+{
+  "app": "search",
+  "owner": "example-analyst",
+  "sid": "<REDACTED_SAVED_ALERT_SID>",
+  "results_link": "https://splunk.example.invalid/app/search/search",
+  "search_name": "Detect Powershell Execution",
+  "result": {
+    "host": "workstation.example.invalid",
+    "User": "LAB\\example-user",
+    "_time": "2026-01-01T07:00:00.877+0700",
+    "Image": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+    "ParentImage": "C:\\Windows\\System32\\cmd.exe",
+    "ParentCommandLine": "<REDACTED_PARENT_COMMAND_LINE>",
+    "CommandLine": "<REDACTED_COMMAND_LINE>"
+  }
+}

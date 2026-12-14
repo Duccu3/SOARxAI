@@ -1,0 +1,24 @@
+{
+  "workflow_status_on_import": "offline",
+  "webhook": {
+    "status": "offline"
+  },
+  "schedules": [
+    {
+      "status": "offline",
+      "inputs": {
+        "mode": "automatic"
+      },
+      "cron": null,
+      "every": "PT1M",
+      "offset": null,
+      "start_at": "2026-12-13T23:02:55Z",
+      "end_at": "2026-12-13T23:03:19Z",
+      "timeout": 90
+    }
+  ],
+  "case_trigger": null,
+  "required_secret_references": [
+    "ssh.PRIVATE_KEY"
+  ]
+}

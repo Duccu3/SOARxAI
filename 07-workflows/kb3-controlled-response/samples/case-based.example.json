@@ -1,0 +1,6 @@
+{
+  "mode": "case",
+  "action": "block_ip",
+  "case_id": "00000000-0000-4000-8000-000000000045",
+  "reason": "Ví dụ cấu trúc Case-based"
+}

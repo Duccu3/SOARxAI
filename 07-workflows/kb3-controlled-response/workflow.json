@@ -1,0 +1,992 @@
+{
+  "metadata": {
+    "title": "TEST - KB3 Controlled Incident Response",
+    "description": "Operator-initiated lab incident response. Firewall execution locked pending verification of Tracecat run access.",
+    "status": "offline",
+    "alias": null,
+    "error_handler": null
+  },
+  "definition": {
+    "entrypoint": {
+      "ref": "route_response_mode",
+      "expects": {
+        "mode": {
+          "type": "str",
+          "description": null,
+          "enum": [
+            "manual",
+            "case",
+            "automatic"
+          ],
+          "optional": null
+        },
+        "action": {
+          "type": "str | None",
+          "description": null,
+          "enum": [
+            "block_ip",
+            "unblock_ip"
+          ],
+          "optional": true,
+          "default": null
+        },
+        "reason": {
+          "type": "str | None",
+          "description": null,
+          "enum": null,
+          "optional": true,
+          "default": null
+        },
+        "case_id": {
+          "type": "str | None",
+          "description": null,
+          "enum": null,
+          "optional": true,
+          "default": null
+        },
+        "source_ip": {
+          "type": "str | None",
+          "description": null,
+          "enum": null,
+          "optional": true,
+          "default": null
+        }
+      }
+    },
+    "actions": [
+      {
+        "ref": "acquire_response_claim",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "context": "${{ ENV.workflow }}",
+            "plan": "${{ ACTIONS.response_decision.result }}"
+          },
+          "script": "from tracecat_registry.core.table import delete_row, insert_row, lookup, update_row\n\nLEDGER = \"kb3_response_ledger\"\nACTIVE = \"reserved\"\n\n\ndef keys(plan):\n    target = \"|\".join((plan[\"firewall\"], plan[\"table\"], plan[\"source_ip\"]))\n    request = plan[\"request_id\"]\n    return {\n        \"lock\": \"lock:\" + target,\n        \"owner\": \"ownership:\" + target,\n        \"consume\": \"consume:\" + request,\n        \"result\": \"result:\" + request,\n    }\n\n\nasync def get(table, key):\n    return await lookup(table=table, column=\"record_key\", value=key)\n\n\nasync def add(table, key, fields):\n    row = {\"record_key\": key, **fields}\n    try:\n        await insert_row(table=table, row_data=row, upsert=False)\n    except Exception:\n        existing = await get(table, key)\n        if existing:\n            return False\n        raise\n    saved = await get(table, key)\n    if not saved or any(saved.get(k) != v for k, v in row.items()):\n        raise RuntimeError(\"ledger_insert_readback_mismatch\")\n    return True\n\n\ndef binding(plan, execution):\n    return {\"request_id\": plan[\"request_id\"], \"owner_execution\": execution,\n            \"firewall\": plan[\"firewall\"], \"firewall_table\": plan[\"table\"],\n            \"source_ip\": plan[\"source_ip\"], \"action\": plan[\"action\"]}\n\n\nasync def release(table, key, execution, request):\n    lock = await get(table, key)\n    if (not lock or lock.get(\"record_type\") != \"execution_claim\" or\n            lock.get(\"owner_execution\") != execution or lock.get(\"request_id\") != request):\n        raise RuntimeError(\"claim_owner_mismatch\")\n    await delete_row(table=table, row_id=lock[\"id\"])\n    # Another request can acquire the same key after this row is deleted.\n    after = await get(table, key)\n    if after and after.get(\"id\") == lock[\"id\"]:\n        raise RuntimeError(\"claim_release_unverified\")\n\n\nasync def acquire(table, plan, execution):\n    if plan.get(\"execution_enabled\") is not True or plan.get(\"status\") != \"READY\" or not execution:\n        return {\"claim_acquired\": False, \"claim_status\": \"OPERATOR_ACCESS_UNVERIFIED\"}\n    q = keys(plan)\n    if await get(table, q[\"consume\"]) or await get(table, q[\"result\"]):\n        return {\"claim_acquired\": False, \"claim_status\": \"REQUEST_ALREADY_USED\"}\n    fields = binding(plan, execution)\n    if not await add(table, q[\"lock\"], {**fields, \"record_type\": \"execution_claim\", \"status\": ACTIVE}):\n        return {\"claim_acquired\": False, \"claim_status\": \"TARGET_BUSY_OR_RECONCILIATION_REQUIRED\"}\n    # A failure after locking leaves the lock in place for reconciliation.\n    if not await add(table, q[\"consume\"], {**fields, \"record_type\": \"request_consumption\", \"status\": \"consumed\"}):\n        return {\"claim_acquired\": False, \"claim_status\": \"RECONCILIATION_REQUIRED\"}\n    return {\"claim_acquired\": True, \"claim_status\": ACTIVE}\n\n\nasync def ownership_for(table, plan, execution):\n    q = keys(plan)\n    lock = await get(table, q[\"lock\"])\n    fields = binding(plan, execution)\n    if (not lock or lock.get(\"record_type\") != \"execution_claim\" or lock.get(\"status\") != ACTIVE\n            or any(lock.get(k) != v for k, v in fields.items())):\n        raise RuntimeError(\"claim_owner_mismatch\")\n    row = await get(table, q[\"owner\"])\n    if row is None:\n        return None\n    if (row.get(\"record_type\") != \"ownership\" or any(row.get(k) != fields[k] for k in\n            (\"firewall\", \"firewall_table\", \"source_ip\")) or not isinstance(row.get(\"ownership\"), dict)):\n        raise RuntimeError(\"ownership_scope_mismatch\")\n    return row[\"ownership\"]\n\n\nasync def record_result(table, plan, execution, outcome):\n    q = keys(plan)\n    ownership = await ownership_for(table, plan, execution)\n    status = outcome.get(\"status\")\n    verified = outcome.get(\"verified\") is True\n    changed = status in (\"BLOCKED\", \"UNBLOCKED\")\n    can_release = ((status == \"BLOCKED\" and plan[\"action\"] == \"block_ip\" and verified and not ownership)\n        or (status == \"UNBLOCKED\" and plan[\"action\"] == \"unblock_ip\" and verified and ownership\n            and ownership.get(\"managed\") is True and ownership.get(\"other_active_requests\") == 0)\n        or (status in (\"ALREADY_BLOCKED\", \"ALREADY_ABSENT\", \"REJECTED\") and outcome.get(\"mutation_attempted\") is False))\n    fields = binding(plan, execution)\n    state = status if can_release else \"RECONCILIATION_REQUIRED\"\n    if not await add(table, q[\"result\"], {**fields, \"record_type\": \"verification_result\",\n                     \"status\": state, \"verification\": outcome}):\n        raise RuntimeError(\"verification_already_recorded\")\n    if not can_release:\n        return {\"status\": state, \"claim_released\": False}\n    if changed:\n        if status == \"BLOCKED\":\n            projection = {\"managed\": True, \"other_active_requests\": 0}\n            owner_fields = {**fields, \"record_type\": \"ownership\", \"status\": \"active\", \"ownership\": projection}\n            if not await add(table, q[\"owner\"], owner_fields):\n                raise RuntimeError(\"ownership_exists_reconciliation_required\")\n        else:\n            owner_row = await get(table, q[\"owner\"])\n            if not owner_row or owner_row.get(\"ownership\") != ownership:\n                raise RuntimeError(\"ownership_changed_reconciliation_required\")\n            await delete_row(table=table, row_id=owner_row[\"id\"])\n            if await get(table, q[\"owner\"]):\n                raise RuntimeError(\"ownership_removal_unverified\")\n    await release(table, q[\"lock\"], execution, plan[\"request_id\"])\n    return {\"status\": state, \"claim_released\": True}\n\n\nasync def main(plan, context):\n    result = await acquire(LEDGER, plan, context.get(\"execution_id\"))\n    return {**plan, **result, \"verified\": False}\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "response_decision"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "automatic_no_candidate",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "result": "${{ ACTIONS.select_automatic_case.result }}"
+          },
+          "script": "def main(result):\n    return result\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "select_automatic_case"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.select_automatic_case.result.status != \"AUTO_SEARCH\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "automatic_no_search",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "result": "${{ ACTIONS.prepare_automatic.result }}"
+          },
+          "script": "def main(result):\n    return result\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "prepare_automatic"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.prepare_automatic.result.search_allowed == False }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "evaluate_automatic_policy",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "case": "${{ ACTIONS.get_automatic_case.result || None }}",
+            "scope": "${{ ACTIONS.select_automatic_case.result }}"
+          },
+          "script": "from datetime import datetime, timedelta, timezone\nfrom uuid import UUID, uuid5, NAMESPACE_URL\nimport hashlib\nimport json\nimport math\n\n# Draft configuration. Set only through an authorized workflow change.\nNORMAL_ENABLED = False\nLAB_ENABLED = False\nPREVIEW_ONLY = True\nSCHEDULE_SOURCE_VERIFIED = False\nSCHEDULE_TRIGGER_TYPE = None\nLAB_CASE_ID = None\nLAB_FIXTURE_SHA256 = None\nLAB_EXPIRES_AT = None\nNORMAL_ATTESTATIONS = {}\nFIREWALL = \"192.168.1.146\"\nDESTINATION = \"172.16.2.13\"\nTABLE = \"SOAR_BLOCK_SRC\"\nIP = \"192.168.1.120\"\nPAGE_SIZE = 10\n\ndef digest(value):\n    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,\n        separators=(\",\", \":\"), allow_nan=False).encode(\"utf-8\")).hexdigest()\n\ndef timestamp(value):\n    if not isinstance(value, str):\n        return None\n    try:\n        result = datetime.fromisoformat(value.replace(\"Z\", \"+00:00\"))\n        return result if result.tzinfo else None\n    except ValueError:\n        return None\n\ndef excluded(reason, **extra):\n    return {\"mode\": \"automatic\", \"status\": \"REJECTED\", \"reason_code\": reason,\n            \"execution_enabled\": False, **extra}\n\ndef config():\n    return {\"normal_enabled\": NORMAL_ENABLED, \"lab_enabled\": LAB_ENABLED,\n            \"preview_only\": PREVIEW_ONLY, \"source_verified\": SCHEDULE_SOURCE_VERIFIED,\n            \"schedule_type\": SCHEDULE_TRIGGER_TYPE, \"lab_id\": LAB_CASE_ID,\n            \"lab_sha\": LAB_FIXTURE_SHA256, \"lab_expires\": LAB_EXPIRES_AT,\n            \"normal_attestations\": NORMAL_ATTESTATIONS}\n\ndef prepare(context, cfg, now):\n    source = context.get(\"trigger_type\")\n    status = {\"mode\": \"automatic\", \"execution_enabled\": False, \"search_allowed\": False,\n              \"trigger_type_observed\": source, \"dispatch_type_observed\": context.get(\"dispatch_type\")}\n    if not cfg[\"normal_enabled\"] and not cfg[\"lab_enabled\"]:\n        return dict(status, status=\"AUTO_DISABLED\", reason_code=\"both_auto_policies_disabled\")\n    if cfg[\"normal_enabled\"] and cfg[\"lab_enabled\"]:\n        return dict(status, status=\"REJECTED\", reason_code=\"select_one_auto_policy\")\n    if not cfg[\"schedule_type\"] or source != cfg[\"schedule_type\"] or not context.get(\"execution_id\"):\n        return dict(status, status=\"REJECTED\", reason_code=\"schedule_source_unverified\")\n    if not cfg[\"preview_only\"] and not cfg[\"source_verified\"]:\n        return dict(status, status=\"REJECTED\", reason_code=\"schedule_source_unverified\")\n    if cfg[\"lab_enabled\"]:\n        try:\n            UUID(cfg.get(\"lab_id\") or \"\")\n        except (ValueError, TypeError, AttributeError):\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_case_unconfigured\")\n        expiry = timestamp(cfg.get(\"lab_expires\"))\n        if expiry is None or not (now < expiry <= now + timedelta(minutes=10)):\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_window_expired_or_invalid\")\n        sha = cfg.get(\"lab_sha\")\n        if not isinstance(sha, str) or len(sha) != 64:\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_fixture_unconfigured\")\n    return dict(status, search_allowed=True, status=\"AUTO_SEARCH\",\n                since=(now - timedelta(seconds=300)).isoformat())\n\ndef pick(scope, response, cfg):\n    if not scope.get(\"search_allowed\"):\n        return scope\n    if not isinstance(response, dict) or not isinstance(response.get(\"items\"), list):\n        return excluded(\"invalid_case_search_response\")\n    if response.get(\"has_more\") or len(response[\"items\"]) > PAGE_SIZE:\n        return excluded(\"case_search_limit_reached\")\n    candidates = [c for c in response[\"items\"] if isinstance(c, dict) and\n                  (c.get(\"id\") == cfg[\"lab_id\"] if cfg[\"lab_enabled\"]\n                   else c.get(\"id\") in cfg[\"normal_attestations\"])]\n    if len(candidates) != 1:\n        return excluded(\"no_unique_auto_candidate\")\n    key = candidates[0][\"id\"]\n    return dict(scope, candidate_id=key)\n\ndef projection(payload):\n    return {k: payload.get(k) for k in (\"synthetic_lab_test\", \"src_ip\", \"host\", \"event_time\",\n        \"alert_id\", \"detection_id\", \"analysis_status\", \"failure_count\", \"unique_users\",\n        \"ai_analysis\", \"provenance\")}\n\ndef tagged_lab(case):\n    return any(t == \"lab_test\" or (isinstance(t, dict) and\n        (t.get(\"ref\") == \"lab_test\" or t.get(\"name\") == \"lab_test\")) for t in case.get(\"tags\", []))\n\ndef evaluate_auto(case, scope, cfg, now, protected, consumed=False):\n    if not scope.get(\"candidate_id\"):\n        return scope\n    if not isinstance(case, dict) or case.get(\"id\") != scope[\"candidate_id\"]:\n        return excluded(\"case_missing_or_unreadable\")\n    if case.get(\"status\") not in (\"new\", \"in_progress\"):\n        return excluded(\"case_status_ineligible\")\n    p = case.get(\"payload\")\n    if not isinstance(p, dict):\n        return excluded(\"structured_evidence_missing\")\n    if consumed:\n        return excluded(\"automatic_request_already_consumed\")\n    source = p.get(\"src_ip\")\n    if not isinstance(source, str) or not source:\n        return excluded(\"case_source_not_verified\")\n    if source in protected:\n        return excluded(\"protected_ip\")\n    if source != IP:\n        return excluded(\"source_outside_allowlist\")\n    event = timestamp(p.get(\"event_time\"))\n    if event is None or not 0 <= (now - event).total_seconds() <= 300:\n        return excluded(\"event_outside_window\")\n    lab = cfg[\"lab_enabled\"]\n    try:\n        evidence_digest = digest(projection(p))\n    except (TypeError, ValueError):\n        return excluded(\"structured_evidence_invalid\")\n    if lab:\n        expiry = timestamp(cfg.get(\"lab_expires\"))\n        if expiry is None or not now < expiry <= now + timedelta(minutes=10):\n            return excluded(\"lab_window_expired_or_invalid\")\n        if case[\"id\"] != cfg[\"lab_id\"] or not tagged_lab(case) or p.get(\"synthetic_lab_test\") is not True:\n            return excluded(\"case_is_not_pinned_lab_fixture\")\n        if evidence_digest != cfg[\"lab_sha\"] or p.get(\"host\") != DESTINATION:\n            return excluded(\"lab_fixture_mismatch\")\n    else:\n        if tagged_lab(case) or p.get(\"synthetic_lab_test\") is not None:\n            return excluded(\"synthetic_case_not_allowed\")\n        attested = cfg[\"normal_attestations\"].get(case[\"id\"]) or {}\n        if not attested.get(\"trusted_source\") or attested.get(\"sha256\") != evidence_digest:\n            return excluded(\"case_provenance_unverified\")\n        if (attested.get(\"destination\") != DESTINATION or attested.get(\"firewall\") != FIREWALL\n                or attested.get(\"table\") != TABLE or attested.get(\"host\") != p.get(\"host\")):\n            return excluded(\"case_enforcement_scope_unverified\")\n        ai = p.get(\"ai_analysis\")\n        if p.get(\"analysis_status\") != \"completed\" or not isinstance(ai, dict):\n            return excluded(\"case_analysis_incomplete\")\n        confidence = ai.get(\"confidence\")\n        if (ai.get(\"classification\") != \"true_positive\" or type(confidence) not in (float, int)\n                or not math.isfinite(confidence) or not 0.90 <= confidence <= 1):\n            return excluded(\"classification_or_confidence_ineligible\")\n        if any(type(p.get(k)) is not int or p[k] < minimum for k, minimum in\n               ((\"failure_count\", 20), (\"unique_users\", 5))):\n            return excluded(\"event_counts_insufficient\")\n        actions = ai.get(\"recommended_actions\")\n        if (attested.get(\"approval_policy\") != \"not_required\" or not isinstance(actions, list)\n                or any(not isinstance(a, dict) or a.get(\"requires_approval\") is not False for a in actions)):\n            return excluded(\"separate_approval_unresolved\")\n    return {\"mode\": \"automatic\", \"status\": \"AUTO_PREVIEW_ELIGIBLE\" if cfg[\"preview_only\"] else \"AUTO_ELIGIBLE\",\n            \"case_id\": case[\"id\"], \"source_ip\": source, \"action\": \"block_ip\", \"firewall\": FIREWALL,\n            \"table\": TABLE, \"destination\": DESTINATION, \"reason\": \"KB3 automatic block\",\n            \"direction\": \"WAN ingress\", \"synthetic_lab_test\": lab,\n            \"request_id\": str(uuid5(NAMESPACE_URL, \"tracecat:kb3:auto:block:\" + case[\"id\"])),\n            \"execution_enabled\": False}\n\nPROTECTED = {\n    \"192.168.1.0\", \"192.168.1.1\", \"192.168.1.2\", \"192.168.1.131\",\n    \"192.168.1.138\", \"192.168.1.140\", \"192.168.1.146\", \"192.168.1.255\",\n    \"172.16.2.0\", \"172.16.2.1\", \"172.16.2.13\", \"172.16.2.255\",\n    \"192.0.2.254\", \"255.255.255.255\",\n}\nfrom tracecat_registry.core.table import lookup\n\nasync def main(scope, case):\n    cfg = config()\n    now = datetime.now(timezone.utc)\n    result = evaluate_auto(case, scope, cfg, now, PROTECTED)\n    if result.get(\"status\") in (\"AUTO_ELIGIBLE\", \"AUTO_PREVIEW_ELIGIBLE\"):\n        key = \"consume:\" + result[\"request_id\"]\n        if await lookup(table=\"kb3_response_ledger\", column=\"record_key\", value=key):\n            return excluded(\"automatic_request_already_consumed\")\n    return result\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "get_automatic_case",
+          "get_automatic_case.error"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "get_automatic_case",
+        "description": "",
+        "action": "core.cases.get_case",
+        "args": {
+          "case_id": "${{ ACTIONS.select_automatic_case.result.candidate_id }}"
+        },
+        "depends_on": [
+          "select_automatic_case"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.select_automatic_case.result.status == \"AUTO_SEARCH\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "get_incident_case",
+        "description": "",
+        "action": "core.cases.get_case",
+        "args": {
+          "case_id": "${{ ACTIONS.route_response_mode.result.case_id }}"
+        },
+        "depends_on": [
+          "route_response_mode"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.route_response_mode.result.valid == True && ACTIONS.route_response_mode.result.mode == \"case\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "load_target_ownership",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "context": "${{ ENV.workflow }}",
+            "plan": "${{ ACTIONS.acquire_response_claim.result }}"
+          },
+          "script": "from tracecat_registry.core.table import delete_row, insert_row, lookup, update_row\n\nLEDGER = \"kb3_response_ledger\"\nACTIVE = \"reserved\"\n\n\ndef keys(plan):\n    target = \"|\".join((plan[\"firewall\"], plan[\"table\"], plan[\"source_ip\"]))\n    request = plan[\"request_id\"]\n    return {\n        \"lock\": \"lock:\" + target,\n        \"owner\": \"ownership:\" + target,\n        \"consume\": \"consume:\" + request,\n        \"result\": \"result:\" + request,\n    }\n\n\nasync def get(table, key):\n    return await lookup(table=table, column=\"record_key\", value=key)\n\n\nasync def add(table, key, fields):\n    row = {\"record_key\": key, **fields}\n    try:\n        await insert_row(table=table, row_data=row, upsert=False)\n    except Exception:\n        existing = await get(table, key)\n        if existing:\n            return False\n        raise\n    saved = await get(table, key)\n    if not saved or any(saved.get(k) != v for k, v in row.items()):\n        raise RuntimeError(\"ledger_insert_readback_mismatch\")\n    return True\n\n\ndef binding(plan, execution):\n    return {\"request_id\": plan[\"request_id\"], \"owner_execution\": execution,\n            \"firewall\": plan[\"firewall\"], \"firewall_table\": plan[\"table\"],\n            \"source_ip\": plan[\"source_ip\"], \"action\": plan[\"action\"]}\n\n\nasync def release(table, key, execution, request):\n    lock = await get(table, key)\n    if (not lock or lock.get(\"record_type\") != \"execution_claim\" or\n            lock.get(\"owner_execution\") != execution or lock.get(\"request_id\") != request):\n        raise RuntimeError(\"claim_owner_mismatch\")\n    await delete_row(table=table, row_id=lock[\"id\"])\n    # Another request can acquire the same key after this row is deleted.\n    after = await get(table, key)\n    if after and after.get(\"id\") == lock[\"id\"]:\n        raise RuntimeError(\"claim_release_unverified\")\n\n\nasync def acquire(table, plan, execution):\n    if plan.get(\"execution_enabled\") is not True or plan.get(\"status\") != \"READY\" or not execution:\n        return {\"claim_acquired\": False, \"claim_status\": \"OPERATOR_ACCESS_UNVERIFIED\"}\n    q = keys(plan)\n    if await get(table, q[\"consume\"]) or await get(table, q[\"result\"]):\n        return {\"claim_acquired\": False, \"claim_status\": \"REQUEST_ALREADY_USED\"}\n    fields = binding(plan, execution)\n    if not await add(table, q[\"lock\"], {**fields, \"record_type\": \"execution_claim\", \"status\": ACTIVE}):\n        return {\"claim_acquired\": False, \"claim_status\": \"TARGET_BUSY_OR_RECONCILIATION_REQUIRED\"}\n    # A failure after locking leaves the lock in place for reconciliation.\n    if not await add(table, q[\"consume\"], {**fields, \"record_type\": \"request_consumption\", \"status\": \"consumed\"}):\n        return {\"claim_acquired\": False, \"claim_status\": \"RECONCILIATION_REQUIRED\"}\n    return {\"claim_acquired\": True, \"claim_status\": ACTIVE}\n\n\nasync def ownership_for(table, plan, execution):\n    q = keys(plan)\n    lock = await get(table, q[\"lock\"])\n    fields = binding(plan, execution)\n    if (not lock or lock.get(\"record_type\") != \"execution_claim\" or lock.get(\"status\") != ACTIVE\n            or any(lock.get(k) != v for k, v in fields.items())):\n        raise RuntimeError(\"claim_owner_mismatch\")\n    row = await get(table, q[\"owner\"])\n    if row is None:\n        return None\n    if (row.get(\"record_type\") != \"ownership\" or any(row.get(k) != fields[k] for k in\n            (\"firewall\", \"firewall_table\", \"source_ip\")) or not isinstance(row.get(\"ownership\"), dict)):\n        raise RuntimeError(\"ownership_scope_mismatch\")\n    return row[\"ownership\"]\n\n\nasync def record_result(table, plan, execution, outcome):\n    q = keys(plan)\n    ownership = await ownership_for(table, plan, execution)\n    status = outcome.get(\"status\")\n    verified = outcome.get(\"verified\") is True\n    changed = status in (\"BLOCKED\", \"UNBLOCKED\")\n    can_release = ((status == \"BLOCKED\" and plan[\"action\"] == \"block_ip\" and verified and not ownership)\n        or (status == \"UNBLOCKED\" and plan[\"action\"] == \"unblock_ip\" and verified and ownership\n            and ownership.get(\"managed\") is True and ownership.get(\"other_active_requests\") == 0)\n        or (status in (\"ALREADY_BLOCKED\", \"ALREADY_ABSENT\", \"REJECTED\") and outcome.get(\"mutation_attempted\") is False))\n    fields = binding(plan, execution)\n    state = status if can_release else \"RECONCILIATION_REQUIRED\"\n    if not await add(table, q[\"result\"], {**fields, \"record_type\": \"verification_result\",\n                     \"status\": state, \"verification\": outcome}):\n        raise RuntimeError(\"verification_already_recorded\")\n    if not can_release:\n        return {\"status\": state, \"claim_released\": False}\n    if changed:\n        if status == \"BLOCKED\":\n            projection = {\"managed\": True, \"other_active_requests\": 0}\n            owner_fields = {**fields, \"record_type\": \"ownership\", \"status\": \"active\", \"ownership\": projection}\n            if not await add(table, q[\"owner\"], owner_fields):\n                raise RuntimeError(\"ownership_exists_reconciliation_required\")\n        else:\n            owner_row = await get(table, q[\"owner\"])\n            if not owner_row or owner_row.get(\"ownership\") != ownership:\n                raise RuntimeError(\"ownership_changed_reconciliation_required\")\n            await delete_row(table=table, row_id=owner_row[\"id\"])\n            if await get(table, q[\"owner\"]):\n                raise RuntimeError(\"ownership_removal_unverified\")\n    await release(table, q[\"lock\"], execution, plan[\"request_id\"])\n    return {\"status\": state, \"claim_released\": True}\n\n\nasync def main(plan, context):\n    return {\"ownership\": await ownership_for(LEDGER, plan, context[\"execution_id\"])}\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "acquire_response_claim"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.acquire_response_claim.result.claim_acquired == True }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_block_ip",
+        "description": "",
+        "action": "core.ssh.execute_command",
+        "args": {
+          "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T add ${{ ACTIONS.response_decision.result.source_ip }}",
+          "host": "192.168.1.146",
+          "host_key_checking": true,
+          "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+          "port": 22,
+          "timeout_seconds": 20,
+          "username": "admin"
+        },
+        "depends_on": [
+          "manual_evaluate_existing"
+        ],
+        "interaction": null,
+        "run_if": "${{ (ACTIONS.response_decision.result.mode == \"manual\" || ACTIONS.response_decision.result.mode == \"automatic\") && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.manual_evaluate_existing.result.should_mutate == True && ACTIONS.response_decision.result.action == \"block_ip\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 90,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_check_existing",
+        "description": "",
+        "action": "core.ssh.execute_command",
+        "args": {
+          "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T show",
+          "host": "192.168.1.146",
+          "host_key_checking": true,
+          "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+          "port": 22,
+          "timeout_seconds": 20,
+          "username": "admin"
+        },
+        "depends_on": [
+          "load_target_ownership"
+        ],
+        "interaction": null,
+        "run_if": "${{ (ACTIONS.response_decision.result.mode == \"manual\" || ACTIONS.response_decision.result.mode == \"automatic\") && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.load_target_ownership.result != None }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 90,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_evaluate_existing",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "before": "${{ ACTIONS.manual_check_existing.result || None }}",
+            "plan": "${{ ACTIONS.acquire_response_claim.result }}",
+            "state": "${{ ACTIONS.load_target_ownership.result }}"
+          },
+          "script": "def read_table(ssh):\n    if (not isinstance(ssh, dict) or ssh.get(\"exit_status\") != 0\n            or not isinstance(ssh.get(\"stdout\"), str)):\n        return None\n    from ipaddress import IPv4Network\n    try:\n        return [IPv4Network(line.strip(), strict=False) for line in ssh[\"stdout\"].splitlines() if line.strip()]\n    except (ValueError, TypeError, AttributeError):\n        return None\n\n\ndef assess(plan, before, owner=None):\n    if plan.get(\"status\") != \"READY\" or plan.get(\"claim_acquired\") is not True:\n        return {\"status\": \"REJECTED\", \"should_mutate\": False}\n    table = read_table(before)\n    if table is None:\n        return {\"status\": \"FAILED\", \"should_mutate\": False}\n    from ipaddress import IPv4Address\n    ip = IPv4Address(plan[\"source_ip\"])\n    present = any(ip in network for network in table)\n    exact = any(network.prefixlen == 32 and ip in network for network in table)\n    if owner and owner.get(\"managed\") is True and not exact:\n        return {\"status\": \"RECONCILIATION_REQUIRED\", \"should_mutate\": False}\n    if plan[\"action\"] == \"block_ip\":\n        return {\"status\": \"ALREADY_BLOCKED\" if present else \"READY\", \"should_mutate\": not present}\n    if not owner or owner.get(\"managed\") is not True or owner.get(\"other_active_requests\") != 0:\n        return {\"status\": \"REJECTED\", \"should_mutate\": False}\n    if present and not exact:\n        return {\"status\": \"REJECTED\", \"should_mutate\": False}\n    return {\"status\": \"READY\" if exact else \"ALREADY_ABSENT\", \"should_mutate\": exact}\n\n\ndef main(plan, before, state):\n    return assess(plan, before, state.get(\"ownership\"))\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "manual_check_existing",
+          "manual_check_existing.error"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_readback",
+        "description": "",
+        "action": "core.ssh.execute_command",
+        "args": {
+          "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T show",
+          "host": "192.168.1.146",
+          "host_key_checking": true,
+          "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+          "port": 22,
+          "timeout_seconds": 20,
+          "username": "admin"
+        },
+        "depends_on": [
+          "manual_block_ip",
+          "manual_unblock_ip"
+        ],
+        "interaction": null,
+        "run_if": "${{ (ACTIONS.response_decision.result.mode == \"manual\" || ACTIONS.response_decision.result.mode == \"automatic\") && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.manual_evaluate_existing.result.should_mutate == True }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 90,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_unblock_ip",
+        "description": "",
+        "action": "core.ssh.execute_command",
+        "args": {
+          "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T delete ${{ ACTIONS.response_decision.result.source_ip }}",
+          "host": "192.168.1.146",
+          "host_key_checking": true,
+          "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+          "port": 22,
+          "timeout_seconds": 20,
+          "username": "admin"
+        },
+        "depends_on": [
+          "manual_evaluate_existing"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.response_decision.result.mode == \"manual\" && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.manual_evaluate_existing.result.should_mutate == True && ACTIONS.response_decision.result.action == \"unblock_ip\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 90,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_validate_ip",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "request": "${{ ACTIONS.route_response_mode.result }}"
+          },
+          "script": "from ipaddress import IPv4Address\nfrom uuid import UUID\n\nHOST = \"192.168.1.146\"\nTABLE = \"SOAR_BLOCK_SRC\"\nDESTINATION = \"172.16.2.13\"\nALLOWED = {\"192.168.1.120\"}\nPROTECTED = {\n    \"192.168.1.0\", \"192.168.1.1\", \"192.168.1.2\", \"192.168.1.131\",\n    \"192.168.1.138\", \"192.168.1.140\", \"192.168.1.146\", \"192.168.1.255\",\n    \"172.16.2.0\", \"172.16.2.1\", \"172.16.2.13\", \"172.16.2.255\",\n    \"192.0.2.254\", \"255.255.255.255\",\n}\nCASE_STATUSES = {\"new\", \"in_progress\", \"on_hold\"}\n# Add mappings only after an authorized inventory and traffic-path review.\nVERIFIED_CASE_HOSTS = {}\n\n\ndef route(request):\n    mode = request.get(\"mode\")\n    action = request.get(\"action\")\n    reason = request.get(\"reason\")\n    if mode not in (\"manual\", \"case\") or action not in (\"block_ip\", \"unblock_ip\"):\n        return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"unsupported_mode_or_action\"}\n    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 1000:\n        return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"invalid_reason\"}\n    r = {\"valid\": True, \"mode\": mode, \"action\": action, \"reason\": reason.strip(),\n         \"firewall\": HOST, \"table\": TABLE, \"destination\": DESTINATION, \"direction\": \"WAN ingress\",\n         \"case_id\": None, \"source_ip\": None}\n    if mode == \"case\":\n        try:\n            r[\"case_id\"] = str(UUID(request.get(\"case_id\") or \"\"))\n        except (ValueError, AttributeError, TypeError):\n            return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"invalid_case_uuid\"}\n    else:\n        r[\"source_ip\"] = request.get(\"source_ip\")\n    return r\n\n\ndef ip_policy(value):\n    try:\n        ip = str(IPv4Address(value.strip() if isinstance(value, str) else \"\"))\n    except ValueError:\n        return None, \"invalid_ipv4\"\n    if ip in PROTECTED:\n        return ip, \"protected_ip\"\n    if ip not in ALLOWED:\n        return ip, \"outside_explicit_lab_allowlist\"\n    return ip, None\n\n\ndef evaluate(r, case=None, case_hosts=None):\n    if not r[\"valid\"]:\n        return {**r, \"execution_enabled\": False}\n    result = {**r, \"source_ip\": None, \"status\": \"REJECTED\", \"execution_enabled\": False}\n    if r[\"mode\"] == \"case\":\n        if not isinstance(case, dict) or case.get(\"id\") != r[\"case_id\"]:\n            return dict(result, reason_code=\"case_missing_or_unreadable\")\n        p = case.get(\"payload\")\n        if not isinstance(p, dict) or p.get(\"analysis_status\") != \"completed\":\n            return dict(result, reason_code=\"case_analysis_incomplete\")\n        decision = p.get(\"decision\")\n        ai = p.get(\"ai_analysis\") or p.get(\"analysis\")\n        if not isinstance(ai, dict) or not isinstance(decision, dict):\n            return dict(result, reason_code=\"case_structured_analysis_missing\")\n        source = p.get(\"src_ip\")\n        if not isinstance(source, str) or not source.strip():\n            return dict(result, reason_code=\"case_source_not_verified\")\n        host = p.get(\"host\")\n        if (not isinstance(host, str) or (case_hosts or {}).get(host) != DESTINATION\n                or not all(isinstance(p.get(f), str) and p[f] for f in (\"alert_id\", \"event_time\"))):\n            return dict(result, reason_code=\"case_enforcement_scope_unverified\")\n        if case.get(\"status\") not in CASE_STATUSES:\n            return dict(result, reason_code=\"case_status_ineligible\")\n        result[\"classification\"] = ai.get(\"classification\")\n        result[\"recommendation_count\"] = len(ai[\"recommended_actions\"]) if isinstance(ai.get(\"recommended_actions\"), list) else 0\n    else:\n        source = r[\"source_ip\"]\n    ip, error = ip_policy(source)\n    if error:\n        return dict(result, reason_code=error)\n    return dict(result, source_ip=ip, status=\"POLICY_ELIGIBLE\",\n                reason_code=\"response_policy_matched\")\n\n\ndef main(request):\n    return evaluate(request)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "route_response_mode"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.route_response_mode.result.valid == True && ACTIONS.route_response_mode.result.mode == \"manual\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "manual_verify_block",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "mutation": "${{ (ACTIONS.manual_block_ip.result || None) if ACTIONS.response_decision.result.action == \"block_ip\" else (ACTIONS.manual_unblock_ip.result || None) }}",
+            "plan": "${{ ACTIONS.response_decision.result }}",
+            "readback": "${{ ACTIONS.manual_readback.result || None }}"
+          },
+          "script": "def read_table(ssh):\n    if (not isinstance(ssh, dict) or ssh.get(\"exit_status\") != 0\n            or not isinstance(ssh.get(\"stdout\"), str)):\n        return None\n    from ipaddress import IPv4Network\n    try:\n        return [IPv4Network(line.strip(), strict=False) for line in ssh[\"stdout\"].splitlines() if line.strip()]\n    except (ValueError, TypeError, AttributeError):\n        return None\n\n\ndef verify(plan, mutation, after):\n    table = read_table(after)\n    if not isinstance(mutation, dict) or mutation.get(\"exit_status\") != 0:\n        return {\"status\": \"FAILED\", \"verified\": False, \"reconciliation_required\": True,\n                \"mutation_attempted\": True, \"reason_code\": \"mutation_failed_or_unconfirmed\"}\n    # pfctl writes its table mutation count to stderr. Require one real change.\n    verb = \"added\" if plan[\"action\"] == \"block_ip\" else \"deleted\"\n    summaries = (mutation.get(\"stderr\") or \"\").splitlines() + (mutation.get(\"stdout\") or \"\").splitlines()\n    expected = f\"1/1 addresses {verb}.\"\n    if expected not in [line.strip() for line in summaries]:\n        return {\"status\": \"VERIFICATION_FAILED\", \"verified\": False, \"reconciliation_required\": True,\n                \"mutation_attempted\": True, \"reason_code\": \"pfctl_mutation_count_unconfirmed\"}\n    from ipaddress import IPv4Address\n    ip = IPv4Address(plan[\"source_ip\"])\n    if plan[\"action\"] == \"block_ip\":\n        verified = table is not None and any(net.prefixlen == 32 and ip in net for net in table)\n        success = \"BLOCKED\"\n    else:\n        verified = table is not None and not any(ip in net for net in table)\n        success = \"UNBLOCKED\"\n    return {\"status\": success if verified else \"VERIFICATION_FAILED\", \"verified\": verified,\n            \"reconciliation_required\": not verified, \"verification_method\": \"pf_table_readback\",\n            \"mutation_attempted\": True}\n\n\ndef main(plan, mutation, readback):\n    return verify(plan, mutation, readback)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "manual_block_ip.error",
+          "manual_readback",
+          "manual_readback.error",
+          "manual_unblock_ip.error"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "plan_case_response",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "case": "${{ ACTIONS.get_incident_case.result || None }}",
+            "request": "${{ ACTIONS.route_response_mode.result }}"
+          },
+          "script": "from ipaddress import IPv4Address\nfrom uuid import UUID\n\nHOST = \"192.168.1.146\"\nTABLE = \"SOAR_BLOCK_SRC\"\nDESTINATION = \"172.16.2.13\"\nALLOWED = {\"192.168.1.120\"}\nPROTECTED = {\n    \"192.168.1.0\", \"192.168.1.1\", \"192.168.1.2\", \"192.168.1.131\",\n    \"192.168.1.138\", \"192.168.1.140\", \"192.168.1.146\", \"192.168.1.255\",\n    \"172.16.2.0\", \"172.16.2.1\", \"172.16.2.13\", \"172.16.2.255\",\n    \"192.0.2.254\", \"255.255.255.255\",\n}\nCASE_STATUSES = {\"new\", \"in_progress\", \"on_hold\"}\n# Add mappings only after an authorized inventory and traffic-path review.\nVERIFIED_CASE_HOSTS = {}\n\n\ndef route(request):\n    mode = request.get(\"mode\")\n    action = request.get(\"action\")\n    reason = request.get(\"reason\")\n    if mode not in (\"manual\", \"case\") or action not in (\"block_ip\", \"unblock_ip\"):\n        return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"unsupported_mode_or_action\"}\n    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 1000:\n        return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"invalid_reason\"}\n    r = {\"valid\": True, \"mode\": mode, \"action\": action, \"reason\": reason.strip(),\n         \"firewall\": HOST, \"table\": TABLE, \"destination\": DESTINATION, \"direction\": \"WAN ingress\",\n         \"case_id\": None, \"source_ip\": None}\n    if mode == \"case\":\n        try:\n            r[\"case_id\"] = str(UUID(request.get(\"case_id\") or \"\"))\n        except (ValueError, AttributeError, TypeError):\n            return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"invalid_case_uuid\"}\n    else:\n        r[\"source_ip\"] = request.get(\"source_ip\")\n    return r\n\n\ndef ip_policy(value):\n    try:\n        ip = str(IPv4Address(value.strip() if isinstance(value, str) else \"\"))\n    except ValueError:\n        return None, \"invalid_ipv4\"\n    if ip in PROTECTED:\n        return ip, \"protected_ip\"\n    if ip not in ALLOWED:\n        return ip, \"outside_explicit_lab_allowlist\"\n    return ip, None\n\n\ndef evaluate(r, case=None, case_hosts=None):\n    if not r[\"valid\"]:\n        return {**r, \"execution_enabled\": False}\n    result = {**r, \"source_ip\": None, \"status\": \"REJECTED\", \"execution_enabled\": False}\n    if r[\"mode\"] == \"case\":\n        if not isinstance(case, dict) or case.get(\"id\") != r[\"case_id\"]:\n            return dict(result, reason_code=\"case_missing_or_unreadable\")\n        p = case.get(\"payload\")\n        if not isinstance(p, dict) or p.get(\"analysis_status\") != \"completed\":\n            return dict(result, reason_code=\"case_analysis_incomplete\")\n        decision = p.get(\"decision\")\n        ai = p.get(\"ai_analysis\") or p.get(\"analysis\")\n        if not isinstance(ai, dict) or not isinstance(decision, dict):\n            return dict(result, reason_code=\"case_structured_analysis_missing\")\n        source = p.get(\"src_ip\")\n        if not isinstance(source, str) or not source.strip():\n            return dict(result, reason_code=\"case_source_not_verified\")\n        host = p.get(\"host\")\n        if (not isinstance(host, str) or (case_hosts or {}).get(host) != DESTINATION\n                or not all(isinstance(p.get(f), str) and p[f] for f in (\"alert_id\", \"event_time\"))):\n            return dict(result, reason_code=\"case_enforcement_scope_unverified\")\n        if case.get(\"status\") not in CASE_STATUSES:\n            return dict(result, reason_code=\"case_status_ineligible\")\n        result[\"classification\"] = ai.get(\"classification\")\n        result[\"recommendation_count\"] = len(ai[\"recommended_actions\"]) if isinstance(ai.get(\"recommended_actions\"), list) else 0\n    else:\n        source = r[\"source_ip\"]\n    ip, error = ip_policy(source)\n    if error:\n        return dict(result, reason_code=error)\n    return dict(result, source_ip=ip, status=\"POLICY_ELIGIBLE\",\n                reason_code=\"response_policy_matched\")\n\n\ndef main(request, case):\n    return evaluate(request, case, VERIFIED_CASE_HOSTS)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "get_incident_case",
+          "get_incident_case.error"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "prepare_automatic",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "context": "${{ ENV.workflow }}"
+          },
+          "script": "from datetime import datetime, timedelta, timezone\nfrom uuid import UUID, uuid5, NAMESPACE_URL\nimport hashlib\nimport json\nimport math\n\n# Draft configuration. Set only through an authorized workflow change.\nNORMAL_ENABLED = False\nLAB_ENABLED = False\nPREVIEW_ONLY = True\nSCHEDULE_SOURCE_VERIFIED = False\nSCHEDULE_TRIGGER_TYPE = None\nLAB_CASE_ID = None\nLAB_FIXTURE_SHA256 = None\nLAB_EXPIRES_AT = None\nNORMAL_ATTESTATIONS = {}\nFIREWALL = \"192.168.1.146\"\nDESTINATION = \"172.16.2.13\"\nTABLE = \"SOAR_BLOCK_SRC\"\nIP = \"192.168.1.120\"\nPAGE_SIZE = 10\n\ndef digest(value):\n    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,\n        separators=(\",\", \":\"), allow_nan=False).encode(\"utf-8\")).hexdigest()\n\ndef timestamp(value):\n    if not isinstance(value, str):\n        return None\n    try:\n        result = datetime.fromisoformat(value.replace(\"Z\", \"+00:00\"))\n        return result if result.tzinfo else None\n    except ValueError:\n        return None\n\ndef excluded(reason, **extra):\n    return {\"mode\": \"automatic\", \"status\": \"REJECTED\", \"reason_code\": reason,\n            \"execution_enabled\": False, **extra}\n\ndef config():\n    return {\"normal_enabled\": NORMAL_ENABLED, \"lab_enabled\": LAB_ENABLED,\n            \"preview_only\": PREVIEW_ONLY, \"source_verified\": SCHEDULE_SOURCE_VERIFIED,\n            \"schedule_type\": SCHEDULE_TRIGGER_TYPE, \"lab_id\": LAB_CASE_ID,\n            \"lab_sha\": LAB_FIXTURE_SHA256, \"lab_expires\": LAB_EXPIRES_AT,\n            \"normal_attestations\": NORMAL_ATTESTATIONS}\n\ndef prepare(context, cfg, now):\n    source = context.get(\"trigger_type\")\n    status = {\"mode\": \"automatic\", \"execution_enabled\": False, \"search_allowed\": False,\n              \"trigger_type_observed\": source, \"dispatch_type_observed\": context.get(\"dispatch_type\")}\n    if not cfg[\"normal_enabled\"] and not cfg[\"lab_enabled\"]:\n        return dict(status, status=\"AUTO_DISABLED\", reason_code=\"both_auto_policies_disabled\")\n    if cfg[\"normal_enabled\"] and cfg[\"lab_enabled\"]:\n        return dict(status, status=\"REJECTED\", reason_code=\"select_one_auto_policy\")\n    if not cfg[\"schedule_type\"] or source != cfg[\"schedule_type\"] or not context.get(\"execution_id\"):\n        return dict(status, status=\"REJECTED\", reason_code=\"schedule_source_unverified\")\n    if not cfg[\"preview_only\"] and not cfg[\"source_verified\"]:\n        return dict(status, status=\"REJECTED\", reason_code=\"schedule_source_unverified\")\n    if cfg[\"lab_enabled\"]:\n        try:\n            UUID(cfg.get(\"lab_id\") or \"\")\n        except (ValueError, TypeError, AttributeError):\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_case_unconfigured\")\n        expiry = timestamp(cfg.get(\"lab_expires\"))\n        if expiry is None or not (now < expiry <= now + timedelta(minutes=10)):\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_window_expired_or_invalid\")\n        sha = cfg.get(\"lab_sha\")\n        if not isinstance(sha, str) or len(sha) != 64:\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_fixture_unconfigured\")\n    return dict(status, search_allowed=True, status=\"AUTO_SEARCH\",\n                since=(now - timedelta(seconds=300)).isoformat())\n\ndef pick(scope, response, cfg):\n    if not scope.get(\"search_allowed\"):\n        return scope\n    if not isinstance(response, dict) or not isinstance(response.get(\"items\"), list):\n        return excluded(\"invalid_case_search_response\")\n    if response.get(\"has_more\") or len(response[\"items\"]) > PAGE_SIZE:\n        return excluded(\"case_search_limit_reached\")\n    candidates = [c for c in response[\"items\"] if isinstance(c, dict) and\n                  (c.get(\"id\") == cfg[\"lab_id\"] if cfg[\"lab_enabled\"]\n                   else c.get(\"id\") in cfg[\"normal_attestations\"])]\n    if len(candidates) != 1:\n        return excluded(\"no_unique_auto_candidate\")\n    key = candidates[0][\"id\"]\n    return dict(scope, candidate_id=key)\n\ndef projection(payload):\n    return {k: payload.get(k) for k in (\"synthetic_lab_test\", \"src_ip\", \"host\", \"event_time\",\n        \"alert_id\", \"detection_id\", \"analysis_status\", \"failure_count\", \"unique_users\",\n        \"ai_analysis\", \"provenance\")}\n\ndef tagged_lab(case):\n    return any(t == \"lab_test\" or (isinstance(t, dict) and\n        (t.get(\"ref\") == \"lab_test\" or t.get(\"name\") == \"lab_test\")) for t in case.get(\"tags\", []))\n\ndef evaluate_auto(case, scope, cfg, now, protected, consumed=False):\n    if not scope.get(\"candidate_id\"):\n        return scope\n    if not isinstance(case, dict) or case.get(\"id\") != scope[\"candidate_id\"]:\n        return excluded(\"case_missing_or_unreadable\")\n    if case.get(\"status\") not in (\"new\", \"in_progress\"):\n        return excluded(\"case_status_ineligible\")\n    p = case.get(\"payload\")\n    if not isinstance(p, dict):\n        return excluded(\"structured_evidence_missing\")\n    if consumed:\n        return excluded(\"automatic_request_already_consumed\")\n    source = p.get(\"src_ip\")\n    if not isinstance(source, str) or not source:\n        return excluded(\"case_source_not_verified\")\n    if source in protected:\n        return excluded(\"protected_ip\")\n    if source != IP:\n        return excluded(\"source_outside_allowlist\")\n    event = timestamp(p.get(\"event_time\"))\n    if event is None or not 0 <= (now - event).total_seconds() <= 300:\n        return excluded(\"event_outside_window\")\n    lab = cfg[\"lab_enabled\"]\n    try:\n        evidence_digest = digest(projection(p))\n    except (TypeError, ValueError):\n        return excluded(\"structured_evidence_invalid\")\n    if lab:\n        expiry = timestamp(cfg.get(\"lab_expires\"))\n        if expiry is None or not now < expiry <= now + timedelta(minutes=10):\n            return excluded(\"lab_window_expired_or_invalid\")\n        if case[\"id\"] != cfg[\"lab_id\"] or not tagged_lab(case) or p.get(\"synthetic_lab_test\") is not True:\n            return excluded(\"case_is_not_pinned_lab_fixture\")\n        if evidence_digest != cfg[\"lab_sha\"] or p.get(\"host\") != DESTINATION:\n            return excluded(\"lab_fixture_mismatch\")\n    else:\n        if tagged_lab(case) or p.get(\"synthetic_lab_test\") is not None:\n            return excluded(\"synthetic_case_not_allowed\")\n        attested = cfg[\"normal_attestations\"].get(case[\"id\"]) or {}\n        if not attested.get(\"trusted_source\") or attested.get(\"sha256\") != evidence_digest:\n            return excluded(\"case_provenance_unverified\")\n        if (attested.get(\"destination\") != DESTINATION or attested.get(\"firewall\") != FIREWALL\n                or attested.get(\"table\") != TABLE or attested.get(\"host\") != p.get(\"host\")):\n            return excluded(\"case_enforcement_scope_unverified\")\n        ai = p.get(\"ai_analysis\")\n        if p.get(\"analysis_status\") != \"completed\" or not isinstance(ai, dict):\n            return excluded(\"case_analysis_incomplete\")\n        confidence = ai.get(\"confidence\")\n        if (ai.get(\"classification\") != \"true_positive\" or type(confidence) not in (float, int)\n                or not math.isfinite(confidence) or not 0.90 <= confidence <= 1):\n            return excluded(\"classification_or_confidence_ineligible\")\n        if any(type(p.get(k)) is not int or p[k] < minimum for k, minimum in\n               ((\"failure_count\", 20), (\"unique_users\", 5))):\n            return excluded(\"event_counts_insufficient\")\n        actions = ai.get(\"recommended_actions\")\n        if (attested.get(\"approval_policy\") != \"not_required\" or not isinstance(actions, list)\n                or any(not isinstance(a, dict) or a.get(\"requires_approval\") is not False for a in actions)):\n            return excluded(\"separate_approval_unresolved\")\n    return {\"mode\": \"automatic\", \"status\": \"AUTO_PREVIEW_ELIGIBLE\" if cfg[\"preview_only\"] else \"AUTO_ELIGIBLE\",\n            \"case_id\": case[\"id\"], \"source_ip\": source, \"action\": \"block_ip\", \"firewall\": FIREWALL,\n            \"table\": TABLE, \"destination\": DESTINATION, \"reason\": \"KB3 automatic block\",\n            \"direction\": \"WAN ingress\", \"synthetic_lab_test\": lab,\n            \"request_id\": str(uuid5(NAMESPACE_URL, \"tracecat:kb3:auto:block:\" + case[\"id\"])),\n            \"execution_enabled\": False}\n\n\ndef main(context):\n    return prepare(context, config(), datetime.now(timezone.utc))\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "route_response_mode"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.route_response_mode.result.valid == True && ACTIONS.route_response_mode.result.mode == \"automatic\" }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "prepare_case_response_record",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "plan": "${{ ACTIONS.acquire_response_claim.result }}",
+            "verification": "${{ ACTIONS.manual_verify_block.result }}"
+          },
+          "script": "def main(plan, verification):\n    if plan.get(\"mode\") != \"case\" or not plan.get(\"case_id\"):\n        return {\"case_id\": None, \"kb3_response\": None}\n    return {\n        \"case_id\": plan[\"case_id\"],\n        \"request_id\": plan.get(\"request_id\"),\n        \"kb3_response\": {\n            \"action\": plan[\"action\"], \"source_ip\": plan[\"source_ip\"], \"destination\": plan[\"destination\"],\n            \"firewall\": plan[\"firewall\"], \"table\": plan[\"table\"], \"reason\": plan[\"reason\"],\n            **verification,\n        },\n    }\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "manual_verify_block"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "prepare_non_mutating_outcome",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "evaluation": "${{ ACTIONS.manual_evaluate_existing.result }}"
+          },
+          "script": "def main(evaluation):\n    return dict(evaluation, mutation_attempted=False, verified=False)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "manual_evaluate_existing"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.manual_evaluate_existing.result.should_mutate == False }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "record_response_outcome",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "context": "${{ ENV.workflow }}",
+            "outcome": "${{ ACTIONS.manual_verify_block.result if ACTIONS.manual_evaluate_existing.result.should_mutate else ACTIONS.prepare_non_mutating_outcome.result }}",
+            "plan": "${{ ACTIONS.acquire_response_claim.result }}"
+          },
+          "script": "from tracecat_registry.core.table import delete_row, insert_row, lookup, update_row\n\nLEDGER = \"kb3_response_ledger\"\nACTIVE = \"reserved\"\n\n\ndef keys(plan):\n    target = \"|\".join((plan[\"firewall\"], plan[\"table\"], plan[\"source_ip\"]))\n    request = plan[\"request_id\"]\n    return {\n        \"lock\": \"lock:\" + target,\n        \"owner\": \"ownership:\" + target,\n        \"consume\": \"consume:\" + request,\n        \"result\": \"result:\" + request,\n    }\n\n\nasync def get(table, key):\n    return await lookup(table=table, column=\"record_key\", value=key)\n\n\nasync def add(table, key, fields):\n    row = {\"record_key\": key, **fields}\n    try:\n        await insert_row(table=table, row_data=row, upsert=False)\n    except Exception:\n        existing = await get(table, key)\n        if existing:\n            return False\n        raise\n    saved = await get(table, key)\n    if not saved or any(saved.get(k) != v for k, v in row.items()):\n        raise RuntimeError(\"ledger_insert_readback_mismatch\")\n    return True\n\n\ndef binding(plan, execution):\n    return {\"request_id\": plan[\"request_id\"], \"owner_execution\": execution,\n            \"firewall\": plan[\"firewall\"], \"firewall_table\": plan[\"table\"],\n            \"source_ip\": plan[\"source_ip\"], \"action\": plan[\"action\"]}\n\n\nasync def release(table, key, execution, request):\n    lock = await get(table, key)\n    if (not lock or lock.get(\"record_type\") != \"execution_claim\" or\n            lock.get(\"owner_execution\") != execution or lock.get(\"request_id\") != request):\n        raise RuntimeError(\"claim_owner_mismatch\")\n    await delete_row(table=table, row_id=lock[\"id\"])\n    # Another request can acquire the same key after this row is deleted.\n    after = await get(table, key)\n    if after and after.get(\"id\") == lock[\"id\"]:\n        raise RuntimeError(\"claim_release_unverified\")\n\n\nasync def acquire(table, plan, execution):\n    if plan.get(\"execution_enabled\") is not True or plan.get(\"status\") != \"READY\" or not execution:\n        return {\"claim_acquired\": False, \"claim_status\": \"OPERATOR_ACCESS_UNVERIFIED\"}\n    q = keys(plan)\n    if await get(table, q[\"consume\"]) or await get(table, q[\"result\"]):\n        return {\"claim_acquired\": False, \"claim_status\": \"REQUEST_ALREADY_USED\"}\n    fields = binding(plan, execution)\n    if not await add(table, q[\"lock\"], {**fields, \"record_type\": \"execution_claim\", \"status\": ACTIVE}):\n        return {\"claim_acquired\": False, \"claim_status\": \"TARGET_BUSY_OR_RECONCILIATION_REQUIRED\"}\n    # A failure after locking leaves the lock in place for reconciliation.\n    if not await add(table, q[\"consume\"], {**fields, \"record_type\": \"request_consumption\", \"status\": \"consumed\"}):\n        return {\"claim_acquired\": False, \"claim_status\": \"RECONCILIATION_REQUIRED\"}\n    return {\"claim_acquired\": True, \"claim_status\": ACTIVE}\n\n\nasync def ownership_for(table, plan, execution):\n    q = keys(plan)\n    lock = await get(table, q[\"lock\"])\n    fields = binding(plan, execution)\n    if (not lock or lock.get(\"record_type\") != \"execution_claim\" or lock.get(\"status\") != ACTIVE\n            or any(lock.get(k) != v for k, v in fields.items())):\n        raise RuntimeError(\"claim_owner_mismatch\")\n    row = await get(table, q[\"owner\"])\n    if row is None:\n        return None\n    if (row.get(\"record_type\") != \"ownership\" or any(row.get(k) != fields[k] for k in\n            (\"firewall\", \"firewall_table\", \"source_ip\")) or not isinstance(row.get(\"ownership\"), dict)):\n        raise RuntimeError(\"ownership_scope_mismatch\")\n    return row[\"ownership\"]\n\n\nasync def record_result(table, plan, execution, outcome):\n    q = keys(plan)\n    ownership = await ownership_for(table, plan, execution)\n    status = outcome.get(\"status\")\n    verified = outcome.get(\"verified\") is True\n    changed = status in (\"BLOCKED\", \"UNBLOCKED\")\n    can_release = ((status == \"BLOCKED\" and plan[\"action\"] == \"block_ip\" and verified and not ownership)\n        or (status == \"UNBLOCKED\" and plan[\"action\"] == \"unblock_ip\" and verified and ownership\n            and ownership.get(\"managed\") is True and ownership.get(\"other_active_requests\") == 0)\n        or (status in (\"ALREADY_BLOCKED\", \"ALREADY_ABSENT\", \"REJECTED\") and outcome.get(\"mutation_attempted\") is False))\n    fields = binding(plan, execution)\n    state = status if can_release else \"RECONCILIATION_REQUIRED\"\n    if not await add(table, q[\"result\"], {**fields, \"record_type\": \"verification_result\",\n                     \"status\": state, \"verification\": outcome}):\n        raise RuntimeError(\"verification_already_recorded\")\n    if not can_release:\n        return {\"status\": state, \"claim_released\": False, \"verified\": False,\n                \"reconciliation_required\": True, \"request_id\": plan[\"request_id\"], \"outcome\": outcome}\n    if changed:\n        if status == \"BLOCKED\":\n            projection = {\"managed\": True, \"other_active_requests\": 0}\n            owner_fields = {**fields, \"record_type\": \"ownership\", \"status\": \"active\", \"ownership\": projection}\n            if not await add(table, q[\"owner\"], owner_fields):\n                raise RuntimeError(\"ownership_exists_reconciliation_required\")\n        else:\n            owner_row = await get(table, q[\"owner\"])\n            if not owner_row or owner_row.get(\"ownership\") != ownership:\n                raise RuntimeError(\"ownership_changed_reconciliation_required\")\n            await delete_row(table=table, row_id=owner_row[\"id\"])\n            if await get(table, q[\"owner\"]):\n                raise RuntimeError(\"ownership_removal_unverified\")\n    await release(table, q[\"lock\"], execution, plan[\"request_id\"])\n    return {\"status\": state, \"claim_released\": True, \"verified\": verified,\n            \"reconciliation_required\": False, \"request_id\": plan[\"request_id\"], \"outcome\": outcome}\n\n\nasync def main(plan, context, outcome):\n    return await record_result(LEDGER, plan, context[\"execution_id\"], outcome)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "manual_verify_block",
+          "prepare_non_mutating_outcome"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "reject_invalid_request",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "request": "${{ ACTIONS.route_response_mode.result }}"
+          },
+          "script": "def main(request):\n    return dict(request, execution_enabled=False)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "route_response_mode"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.route_response_mode.result.valid == False }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "response_decision",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "context": "${{ ENV.workflow }}",
+            "plan": "${{ ACTIONS.reject_invalid_request.result if ACTIONS.route_response_mode.result.valid == False else (ACTIONS.manual_validate_ip.result if ACTIONS.route_response_mode.result.mode == \"manual\" else (ACTIONS.plan_case_response.result if ACTIONS.route_response_mode.result.mode == \"case\" else (ACTIONS.automatic_no_search.result if ACTIONS.prepare_automatic.result.search_allowed == False else (ACTIONS.automatic_no_candidate.result if ACTIONS.select_automatic_case.result.status != \"AUTO_SEARCH\" else ACTIONS.evaluate_automatic_policy.result)))) }}"
+          },
+          "script": "from uuid import NAMESPACE_URL, uuid5\n\n\ndef main(plan, context):\n    base = {**plan, \"execution_enabled\": False}\n    if base.get(\"mode\") == \"automatic\":\n        if (base.get(\"status\") == \"AUTO_ELIGIBLE\" and base.get(\"action\") == \"block_ip\"\n                and context.get(\"execution_id\") and base.get(\"request_id\")):\n            return dict(base, status=\"READY\", execution_enabled=True)\n        return base\n    if base.get(\"status\") != \"POLICY_ELIGIBLE\":\n        return base\n    if base.get(\"mode\") != \"manual\":\n        return dict(base, status=\"REJECTED\", reason_code=\"case_execution_disabled\")\n    execution_id = context.get(\"execution_id\")\n    # Tracecat controls authenticated run access. This filter rejects other trigger origins.\n    if context.get(\"trigger_type\") != \"manual\" or not execution_id:\n        return dict(base, status=\"REJECTED\", reason_code=\"manual_origin_required\")\n    request_id = str(uuid5(NAMESPACE_URL, \"tracecat:kb3:response:\" + execution_id))\n    return dict(base, request_id=request_id, status=\"READY\", execution_enabled=True)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "automatic_no_candidate",
+          "automatic_no_search",
+          "evaluate_automatic_policy",
+          "manual_validate_ip",
+          "plan_case_response",
+          "reject_invalid_request"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "route_response_mode",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "request": "${{ TRIGGER }}"
+          },
+          "script": "from ipaddress import IPv4Address\nfrom uuid import UUID\n\nHOST = \"192.168.1.146\"\nTABLE = \"SOAR_BLOCK_SRC\"\nDESTINATION = \"172.16.2.13\"\nALLOWED = {\"192.168.1.120\"}\nPROTECTED = {\n    \"192.168.1.0\", \"192.168.1.1\", \"192.168.1.2\", \"192.168.1.131\",\n    \"192.168.1.138\", \"192.168.1.140\", \"192.168.1.146\", \"192.168.1.255\",\n    \"172.16.2.0\", \"172.16.2.1\", \"172.16.2.13\", \"172.16.2.255\",\n    \"192.0.2.254\", \"255.255.255.255\",\n}\nCASE_STATUSES = {\"new\", \"in_progress\", \"on_hold\"}\n# Add mappings only after an authorized inventory and traffic-path review.\nVERIFIED_CASE_HOSTS = {}\n\n\ndef route(request):\n    mode = request.get(\"mode\")\n    action = request.get(\"action\")\n    reason = request.get(\"reason\")\n    if mode not in (\"manual\", \"case\") or action not in (\"block_ip\", \"unblock_ip\"):\n        return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"unsupported_mode_or_action\"}\n    if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 1000:\n        return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"invalid_reason\"}\n    r = {\"valid\": True, \"mode\": mode, \"action\": action, \"reason\": reason.strip(),\n         \"firewall\": HOST, \"table\": TABLE, \"destination\": DESTINATION, \"direction\": \"WAN ingress\",\n         \"case_id\": None, \"source_ip\": None}\n    if mode == \"case\":\n        try:\n            r[\"case_id\"] = str(UUID(request.get(\"case_id\") or \"\"))\n        except (ValueError, AttributeError, TypeError):\n            return {\"valid\": False, \"status\": \"REJECTED\", \"reason_code\": \"invalid_case_uuid\"}\n    else:\n        r[\"source_ip\"] = request.get(\"source_ip\")\n    return r\n\n\ndef ip_policy(value):\n    try:\n        ip = str(IPv4Address(value.strip() if isinstance(value, str) else \"\"))\n    except ValueError:\n        return None, \"invalid_ipv4\"\n    if ip in PROTECTED:\n        return ip, \"protected_ip\"\n    if ip not in ALLOWED:\n        return ip, \"outside_explicit_lab_allowlist\"\n    return ip, None\n\n\ndef evaluate(r, case=None, case_hosts=None):\n    if not r[\"valid\"]:\n        return {**r, \"execution_enabled\": False}\n    result = {**r, \"source_ip\": None, \"status\": \"REJECTED\", \"execution_enabled\": False}\n    if r[\"mode\"] == \"case\":\n        if not isinstance(case, dict) or case.get(\"id\") != r[\"case_id\"]:\n            return dict(result, reason_code=\"case_missing_or_unreadable\")\n        p = case.get(\"payload\")\n        if not isinstance(p, dict) or p.get(\"analysis_status\") != \"completed\":\n            return dict(result, reason_code=\"case_analysis_incomplete\")\n        decision = p.get(\"decision\")\n        ai = p.get(\"ai_analysis\") or p.get(\"analysis\")\n        if not isinstance(ai, dict) or not isinstance(decision, dict):\n            return dict(result, reason_code=\"case_structured_analysis_missing\")\n        source = p.get(\"src_ip\")\n        if not isinstance(source, str) or not source.strip():\n            return dict(result, reason_code=\"case_source_not_verified\")\n        host = p.get(\"host\")\n        if (not isinstance(host, str) or (case_hosts or {}).get(host) != DESTINATION\n                or not all(isinstance(p.get(f), str) and p[f] for f in (\"alert_id\", \"event_time\"))):\n            return dict(result, reason_code=\"case_enforcement_scope_unverified\")\n        if case.get(\"status\") not in CASE_STATUSES:\n            return dict(result, reason_code=\"case_status_ineligible\")\n        result[\"classification\"] = ai.get(\"classification\")\n        result[\"recommendation_count\"] = len(ai[\"recommended_actions\"]) if isinstance(ai.get(\"recommended_actions\"), list) else 0\n    else:\n        source = r[\"source_ip\"]\n    ip, error = ip_policy(source)\n    if error:\n        return dict(result, reason_code=error)\n    return dict(result, source_ip=ip, status=\"POLICY_ELIGIBLE\",\n                reason_code=\"response_policy_matched\")\n\n\ndef main(request):\n    if request.get(\"mode\") == \"automatic\":\n        if any(request.get(field) is not None for field in (\"action\", \"reason\", \"source_ip\", \"case_id\")):\n            return {\"valid\": False, \"mode\": \"automatic\", \"status\": \"REJECTED\",\n                    \"reason_code\": \"automatic_accepts_mode_only\"}\n        return {\"valid\": True, \"mode\": \"automatic\"}\n    return route(request)\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "search_automatic_cases",
+        "description": "",
+        "action": "core.cases.search_cases",
+        "args": {
+          "limit": 10,
+          "order_by": "updated_at",
+          "paginate": true,
+          "sort": "desc",
+          "status": [
+            "new",
+            "in_progress"
+          ],
+          "updated_after": "${{ ACTIONS.prepare_automatic.result.since }}"
+        },
+        "depends_on": [
+          "prepare_automatic"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.prepare_automatic.result.search_allowed == True }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "select_automatic_case",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "cases": "${{ ACTIONS.search_automatic_cases.result || None }}",
+            "scope": "${{ ACTIONS.prepare_automatic.result }}"
+          },
+          "script": "from datetime import datetime, timedelta, timezone\nfrom uuid import UUID, uuid5, NAMESPACE_URL\nimport hashlib\nimport json\nimport math\n\n# Draft configuration. Set only through an authorized workflow change.\nNORMAL_ENABLED = False\nLAB_ENABLED = False\nPREVIEW_ONLY = True\nSCHEDULE_SOURCE_VERIFIED = False\nSCHEDULE_TRIGGER_TYPE = None\nLAB_CASE_ID = None\nLAB_FIXTURE_SHA256 = None\nLAB_EXPIRES_AT = None\nNORMAL_ATTESTATIONS = {}\nFIREWALL = \"192.168.1.146\"\nDESTINATION = \"172.16.2.13\"\nTABLE = \"SOAR_BLOCK_SRC\"\nIP = \"192.168.1.120\"\nPAGE_SIZE = 10\n\ndef digest(value):\n    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False,\n        separators=(\",\", \":\"), allow_nan=False).encode(\"utf-8\")).hexdigest()\n\ndef timestamp(value):\n    if not isinstance(value, str):\n        return None\n    try:\n        result = datetime.fromisoformat(value.replace(\"Z\", \"+00:00\"))\n        return result if result.tzinfo else None\n    except ValueError:\n        return None\n\ndef excluded(reason, **extra):\n    return {\"mode\": \"automatic\", \"status\": \"REJECTED\", \"reason_code\": reason,\n            \"execution_enabled\": False, **extra}\n\ndef config():\n    return {\"normal_enabled\": NORMAL_ENABLED, \"lab_enabled\": LAB_ENABLED,\n            \"preview_only\": PREVIEW_ONLY, \"source_verified\": SCHEDULE_SOURCE_VERIFIED,\n            \"schedule_type\": SCHEDULE_TRIGGER_TYPE, \"lab_id\": LAB_CASE_ID,\n            \"lab_sha\": LAB_FIXTURE_SHA256, \"lab_expires\": LAB_EXPIRES_AT,\n            \"normal_attestations\": NORMAL_ATTESTATIONS}\n\ndef prepare(context, cfg, now):\n    source = context.get(\"trigger_type\")\n    status = {\"mode\": \"automatic\", \"execution_enabled\": False, \"search_allowed\": False,\n              \"trigger_type_observed\": source, \"dispatch_type_observed\": context.get(\"dispatch_type\")}\n    if not cfg[\"normal_enabled\"] and not cfg[\"lab_enabled\"]:\n        return dict(status, status=\"AUTO_DISABLED\", reason_code=\"both_auto_policies_disabled\")\n    if cfg[\"normal_enabled\"] and cfg[\"lab_enabled\"]:\n        return dict(status, status=\"REJECTED\", reason_code=\"select_one_auto_policy\")\n    if not cfg[\"schedule_type\"] or source != cfg[\"schedule_type\"] or not context.get(\"execution_id\"):\n        return dict(status, status=\"REJECTED\", reason_code=\"schedule_source_unverified\")\n    if not cfg[\"preview_only\"] and not cfg[\"source_verified\"]:\n        return dict(status, status=\"REJECTED\", reason_code=\"schedule_source_unverified\")\n    if cfg[\"lab_enabled\"]:\n        try:\n            UUID(cfg.get(\"lab_id\") or \"\")\n        except (ValueError, TypeError, AttributeError):\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_case_unconfigured\")\n        expiry = timestamp(cfg.get(\"lab_expires\"))\n        if expiry is None or not (now < expiry <= now + timedelta(minutes=10)):\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_window_expired_or_invalid\")\n        sha = cfg.get(\"lab_sha\")\n        if not isinstance(sha, str) or len(sha) != 64:\n            return dict(status, status=\"REJECTED\", reason_code=\"lab_fixture_unconfigured\")\n    return dict(status, search_allowed=True, status=\"AUTO_SEARCH\",\n                since=(now - timedelta(seconds=300)).isoformat())\n\ndef pick(scope, response, cfg):\n    if not scope.get(\"search_allowed\"):\n        return scope\n    if not isinstance(response, dict) or not isinstance(response.get(\"items\"), list):\n        return excluded(\"invalid_case_search_response\")\n    if response.get(\"has_more\") or len(response[\"items\"]) > PAGE_SIZE:\n        return excluded(\"case_search_limit_reached\")\n    candidates = [c for c in response[\"items\"] if isinstance(c, dict) and\n                  (c.get(\"id\") == cfg[\"lab_id\"] if cfg[\"lab_enabled\"]\n                   else c.get(\"id\") in cfg[\"normal_attestations\"])]\n    if len(candidates) != 1:\n        return excluded(\"no_unique_auto_candidate\")\n    key = candidates[0][\"id\"]\n    return dict(scope, candidate_id=key)\n\ndef projection(payload):\n    return {k: payload.get(k) for k in (\"synthetic_lab_test\", \"src_ip\", \"host\", \"event_time\",\n        \"alert_id\", \"detection_id\", \"analysis_status\", \"failure_count\", \"unique_users\",\n        \"ai_analysis\", \"provenance\")}\n\ndef tagged_lab(case):\n    return any(t == \"lab_test\" or (isinstance(t, dict) and\n        (t.get(\"ref\") == \"lab_test\" or t.get(\"name\") == \"lab_test\")) for t in case.get(\"tags\", []))\n\ndef evaluate_auto(case, scope, cfg, now, protected, consumed=False):\n    if not scope.get(\"candidate_id\"):\n        return scope\n    if not isinstance(case, dict) or case.get(\"id\") != scope[\"candidate_id\"]:\n        return excluded(\"case_missing_or_unreadable\")\n    if case.get(\"status\") not in (\"new\", \"in_progress\"):\n        return excluded(\"case_status_ineligible\")\n    p = case.get(\"payload\")\n    if not isinstance(p, dict):\n        return excluded(\"structured_evidence_missing\")\n    if consumed:\n        return excluded(\"automatic_request_already_consumed\")\n    source = p.get(\"src_ip\")\n    if not isinstance(source, str) or not source:\n        return excluded(\"case_source_not_verified\")\n    if source in protected:\n        return excluded(\"protected_ip\")\n    if source != IP:\n        return excluded(\"source_outside_allowlist\")\n    event = timestamp(p.get(\"event_time\"))\n    if event is None or not 0 <= (now - event).total_seconds() <= 300:\n        return excluded(\"event_outside_window\")\n    lab = cfg[\"lab_enabled\"]\n    try:\n        evidence_digest = digest(projection(p))\n    except (TypeError, ValueError):\n        return excluded(\"structured_evidence_invalid\")\n    if lab:\n        expiry = timestamp(cfg.get(\"lab_expires\"))\n        if expiry is None or not now < expiry <= now + timedelta(minutes=10):\n            return excluded(\"lab_window_expired_or_invalid\")\n        if case[\"id\"] != cfg[\"lab_id\"] or not tagged_lab(case) or p.get(\"synthetic_lab_test\") is not True:\n            return excluded(\"case_is_not_pinned_lab_fixture\")\n        if evidence_digest != cfg[\"lab_sha\"] or p.get(\"host\") != DESTINATION:\n            return excluded(\"lab_fixture_mismatch\")\n    else:\n        if tagged_lab(case) or p.get(\"synthetic_lab_test\") is not None:\n            return excluded(\"synthetic_case_not_allowed\")\n        attested = cfg[\"normal_attestations\"].get(case[\"id\"]) or {}\n        if not attested.get(\"trusted_source\") or attested.get(\"sha256\") != evidence_digest:\n            return excluded(\"case_provenance_unverified\")\n        if (attested.get(\"destination\") != DESTINATION or attested.get(\"firewall\") != FIREWALL\n                or attested.get(\"table\") != TABLE or attested.get(\"host\") != p.get(\"host\")):\n            return excluded(\"case_enforcement_scope_unverified\")\n        ai = p.get(\"ai_analysis\")\n        if p.get(\"analysis_status\") != \"completed\" or not isinstance(ai, dict):\n            return excluded(\"case_analysis_incomplete\")\n        confidence = ai.get(\"confidence\")\n        if (ai.get(\"classification\") != \"true_positive\" or type(confidence) not in (float, int)\n                or not math.isfinite(confidence) or not 0.90 <= confidence <= 1):\n            return excluded(\"classification_or_confidence_ineligible\")\n        if any(type(p.get(k)) is not int or p[k] < minimum for k, minimum in\n               ((\"failure_count\", 20), (\"unique_users\", 5))):\n            return excluded(\"event_counts_insufficient\")\n        actions = ai.get(\"recommended_actions\")\n        if (attested.get(\"approval_policy\") != \"not_required\" or not isinstance(actions, list)\n                or any(not isinstance(a, dict) or a.get(\"requires_approval\") is not False for a in actions)):\n            return excluded(\"separate_approval_unresolved\")\n    return {\"mode\": \"automatic\", \"status\": \"AUTO_PREVIEW_ELIGIBLE\" if cfg[\"preview_only\"] else \"AUTO_ELIGIBLE\",\n            \"case_id\": case[\"id\"], \"source_ip\": source, \"action\": \"block_ip\", \"firewall\": FIREWALL,\n            \"table\": TABLE, \"destination\": DESTINATION, \"reason\": \"KB3 automatic block\",\n            \"direction\": \"WAN ingress\", \"synthetic_lab_test\": lab,\n            \"request_id\": str(uuid5(NAMESPACE_URL, \"tracecat:kb3:auto:block:\" + case[\"id\"])),\n            \"execution_enabled\": False}\n\n\ndef main(scope, cases):\n    return pick(scope, cases, config())\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "search_automatic_cases",
+          "search_automatic_cases.error"
+        ],
+        "interaction": null,
+        "run_if": null,
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "any",
+        "environment": null,
+        "mask_output": false
+      },
+      {
+        "ref": "update_automatic_case",
+        "description": "",
+        "action": "core.script.run_python",
+        "args": {
+          "allow_network": false,
+          "inputs": {
+            "context": "${{ ENV.workflow }}",
+            "plan": "${{ ACTIONS.acquire_response_claim.result }}",
+            "result": "${{ ACTIONS.record_response_outcome.result }}"
+          },
+          "script": "from datetime import datetime, timezone\nfrom tracecat_registry.core.cases import get_case, update_case\n\n\nasync def main(plan, result, context):\n    request_id = plan[\"request_id\"]\n    case_id = plan[\"case_id\"]\n    record = {\n        \"mode\": \"automatic\", \"source_ip\": plan[\"source_ip\"], \"action\": plan[\"action\"],\n        \"firewall\": plan[\"firewall\"], \"destination\": plan[\"destination\"], \"table\": plan[\"table\"],\n        \"status\": result[\"status\"], \"verified\": result[\"verified\"],\n        \"verification\": result.get(\"outcome\"), \"execution_id\": context[\"execution_id\"],\n        \"executed_at\": datetime.now(timezone.utc).isoformat(),\n        \"synthetic_lab_test\": plan[\"synthetic_lab_test\"],\n    }\n\n    def pending(reason):\n        return {\"status\": \"CASE_UPDATE_PENDING\", \"firewall_status\": result[\"status\"],\n                \"request_id\": request_id, \"case_id\": case_id, \"reason_code\": reason}\n\n    try:\n        case = await get_case(case_id=case_id)\n        if not isinstance(case, dict) or case.get(\"id\") != case_id or not isinstance(case.get(\"payload\"), dict):\n            return pending(\"case_unreadable\")\n        payload = dict(case[\"payload\"])\n        existing = payload.get(\"kb3_responses\", {})\n        if not isinstance(existing, dict):\n            return pending(\"case_response_field_invalid\")\n        if request_id in existing:\n            saved = existing[request_id]\n            if isinstance(saved, dict) and all(saved.get(k) == record[k] for k in record if k != \"executed_at\"):\n                return {\"status\": \"CASE_ALREADY_UPDATED\", \"firewall_status\": result[\"status\"], \"request_id\": request_id}\n            return pending(\"case_response_conflict\")\n        payload[\"kb3_responses\"] = {**existing, request_id: record}\n        await update_case(case_id=case_id, payload=payload)\n        saved = await get_case(case_id=case_id)\n        if not isinstance(saved, dict) or saved.get(\"id\") != case_id or saved.get(\"payload\") != payload:\n            return pending(\"case_update_readback_unverified\")\n    except Exception:\n        return pending(\"case_update_failed\")\n    return {\"status\": \"CASE_UPDATED\", \"firewall_status\": result[\"status\"], \"request_id\": request_id}\n",
+          "timeout_seconds": 20
+        },
+        "depends_on": [
+          "record_response_outcome"
+        ],
+        "interaction": null,
+        "run_if": "${{ ACTIONS.acquire_response_claim.result.mode == \"automatic\" && ACTIONS.record_response_outcome.result.status == \"BLOCKED\" && ACTIONS.record_response_outcome.result.verified == True && ACTIONS.record_response_outcome.result.claim_released == True }}",
+        "for_each": null,
+        "retry_policy": {
+          "max_attempts": 1,
+          "timeout": 30,
+          "retry_until": null
+        },
+        "start_delay": 0,
+        "wait_until": null,
+        "join_strategy": "all",
+        "environment": null,
+        "mask_output": false
+      }
+    ],
+    "config": {
+      "environment": "default",
+      "timeout": 180
+    },
+    "returns": "${{ (ACTIONS.update_automatic_case.result if ACTIONS.acquire_response_claim.result.mode == \"automatic\" && ACTIONS.record_response_outcome.result.status == \"BLOCKED\" && ACTIONS.record_response_outcome.result.verified == True && ACTIONS.record_response_outcome.result.claim_released == True else ACTIONS.record_response_outcome.result) if ACTIONS.acquire_response_claim.result.claim_acquired else ACTIONS.acquire_response_claim.result }}"
+  },
+  "layout": {
+    "trigger": {
+      "x": 0,
+      "y": 0,
+      "position": null
+    },
+    "viewport": {
+      "x": 213.125,
+      "y": -159.125,
+      "zoom": 0.75
+    },
+    "actions": [
+      {
+        "ref": "acquire_response_claim",
+        "x": 500,
+        "y": 710,
+        "position": null
+      },
+      {
+        "ref": "automatic_no_candidate",
+        "x": 690,
+        "y": 1295,
+        "position": null
+      },
+      {
+        "ref": "automatic_no_search",
+        "x": 690,
+        "y": 1160,
+        "position": null
+      },
+      {
+        "ref": "evaluate_automatic_policy",
+        "x": 690,
+        "y": 890,
+        "position": null
+      },
+      {
+        "ref": "get_automatic_case",
+        "x": 690,
+        "y": 755,
+        "position": null
+      },
+      {
+        "ref": "get_incident_case",
+        "x": 300,
+        "y": 525,
+        "position": null
+      },
+      {
+        "ref": "load_target_ownership",
+        "x": 980,
+        "y": 700,
+        "position": null
+      },
+      {
+        "ref": "manual_block_ip",
+        "x": 0,
+        "y": 1150,
+        "position": null
+      },
+      {
+        "ref": "manual_check_existing",
+        "x": 0,
+        "y": 900,
+        "position": null
+      },
+      {
+        "ref": "manual_evaluate_existing",
+        "x": 0,
+        "y": 1025,
+        "position": null
+      },
+      {
+        "ref": "manual_readback",
+        "x": 0,
+        "y": 1400,
+        "position": null
+      },
+      {
+        "ref": "manual_unblock_ip",
+        "x": 0,
+        "y": 1275,
+        "position": null
+      },
+      {
+        "ref": "manual_validate_ip",
+        "x": -300,
+        "y": 400,
+        "position": null
+      },
+      {
+        "ref": "manual_verify_block",
+        "x": 0,
+        "y": 1525,
+        "position": null
+      },
+      {
+        "ref": "plan_case_response",
+        "x": 300,
+        "y": 650,
+        "position": null
+      },
+      {
+        "ref": "prepare_automatic",
+        "x": 690,
+        "y": 350,
+        "position": null
+      },
+      {
+        "ref": "prepare_case_response_record",
+        "x": 500,
+        "y": 840,
+        "position": null
+      },
+      {
+        "ref": "prepare_non_mutating_outcome",
+        "x": 980,
+        "y": 850,
+        "position": null
+      },
+      {
+        "ref": "record_response_outcome",
+        "x": 980,
+        "y": 1000,
+        "position": null
+      },
+      {
+        "ref": "reject_invalid_request",
+        "x": 0,
+        "y": 275,
+        "position": null
+      },
+      {
+        "ref": "response_decision",
+        "x": 0,
+        "y": 775,
+        "position": null
+      },
+      {
+        "ref": "route_response_mode",
+        "x": 0,
+        "y": 150,
+        "position": null
+      },
+      {
+        "ref": "search_automatic_cases",
+        "x": 690,
+        "y": 485,
+        "position": null
+      },
+      {
+        "ref": "select_automatic_case",
+        "x": 690,
+        "y": 620,
+        "position": null
+      },
+      {
+        "ref": "update_automatic_case",
+        "x": 690,
+        "y": 1025,
+        "position": null
+      }
+    ]
+  },
+  "schedules": [
+    {
+      "status": "offline",
+      "inputs": {
+        "mode": "automatic"
+      },
+      "cron": null,
+      "every": "PT1M",
+      "offset": null,
+      "start_at": "2026-12-13T23:02:55Z",
+      "end_at": "2026-12-13T23:03:19Z",
+      "timeout": 90
+    }
+  ],
+  "case_trigger": null
+}

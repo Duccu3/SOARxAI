@@ -1,0 +1,7 @@
+{
+  "synthetic_lab_test": true,
+  "src_ip": "192.0.2.120",
+  "host": "192.0.2.13",
+  "alert_id": "example-kb3-auto-001",
+  "event_time": "2026-01-01T00:00:00Z"
+}

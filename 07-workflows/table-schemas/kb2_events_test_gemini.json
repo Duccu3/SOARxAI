@@ -1,0 +1,133 @@
+{
+  "name": "kb2_events_test_gemini",
+  "columns": [
+    {
+      "name": "fingerprint",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": true
+    },
+    {
+      "name": "source_rule",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "canonical_host",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "canonical_user",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "identity_policy",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "raw_timestamp",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "event_time",
+      "type": "TIMESTAMPTZ",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "time_status",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "process_evidence",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "parent_evidence",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "ingested_at",
+      "type": "TIMESTAMPTZ",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "source_execution_ref",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "correlation_state",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "correlation_evidence",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "source_metadata",
+      "type": "JSONB",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    }
+  ],
+  "indexes": [
+    {
+      "columns": [
+        "fingerprint"
+      ],
+      "unique": true
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+[
+  {
+    "parts": [
+      {
+        "text": "${{ FN.serialize_json(ACTIONS.build_llm_context.result) }}"
+      }
+    ],
+    "role": "user"
+  }
+]

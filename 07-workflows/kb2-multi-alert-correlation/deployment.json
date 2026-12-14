@@ -1,0 +1,11 @@
+{
+  "workflow_status_on_import": "offline",
+  "webhook": {
+    "status": "offline"
+  },
+  "schedules": [],
+  "case_trigger": null,
+  "required_secret_references": [
+    "gemini_rest.API_KEY"
+  ]
+}

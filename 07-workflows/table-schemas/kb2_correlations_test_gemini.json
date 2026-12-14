@@ -1,0 +1,109 @@
+{
+  "name": "kb2_correlations_test_gemini",
+  "columns": [
+    {
+      "name": "record_key",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": true
+    },
+    {
+      "name": "record_type",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "correlation_key",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "state",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "event_fingerprints",
+      "type": "JSONB",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "evidence",
+      "type": "JSONB",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "analysis",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "owner_execution",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "first_seen_at",
+      "type": "TIMESTAMPTZ",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "case_key",
+      "type": "TEXT",
+      "nullable": false,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "case_id",
+      "type": "TEXT",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    },
+    {
+      "name": "last_error",
+      "type": "JSONB",
+      "nullable": true,
+      "default": null,
+      "options": null,
+      "is_index": false
+    }
+  ],
+  "indexes": [
+    {
+      "columns": [
+        "record_key"
+      ],
+      "unique": true
+    }
+  ]
+}

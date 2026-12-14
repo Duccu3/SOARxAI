@@ -1,0 +1,6 @@
+{
+  "mode": "manual",
+  "action": "block_ip",
+  "source_ip": "192.0.2.120",
+  "reason": "Ví dụ cấu trúc Manual Block"
+}

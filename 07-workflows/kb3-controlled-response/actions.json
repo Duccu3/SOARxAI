@@ -1,0 +1,751 @@
+[
+  {
+    "ref": "acquire_response_claim",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "context": "${{ ENV.workflow }}",
+        "plan": "${{ ACTIONS.response_decision.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "response_decision"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/acquire_response_claim.py"
+  },
+  {
+    "ref": "automatic_no_candidate",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "result": "${{ ACTIONS.select_automatic_case.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "select_automatic_case"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.select_automatic_case.result.status != \"AUTO_SEARCH\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/automatic_no_candidate.py"
+  },
+  {
+    "ref": "automatic_no_search",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "result": "${{ ACTIONS.prepare_automatic.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "prepare_automatic"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.prepare_automatic.result.search_allowed == False }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/automatic_no_search.py"
+  },
+  {
+    "ref": "evaluate_automatic_policy",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "case": "${{ ACTIONS.get_automatic_case.result || None }}",
+        "scope": "${{ ACTIONS.select_automatic_case.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "get_automatic_case",
+      "get_automatic_case.error"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/evaluate_automatic_policy.py"
+  },
+  {
+    "ref": "get_automatic_case",
+    "description": "",
+    "action": "core.cases.get_case",
+    "args": {
+      "case_id": "${{ ACTIONS.select_automatic_case.result.candidate_id }}"
+    },
+    "depends_on": [
+      "select_automatic_case"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.select_automatic_case.result.status == \"AUTO_SEARCH\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "get_incident_case",
+    "description": "",
+    "action": "core.cases.get_case",
+    "args": {
+      "case_id": "${{ ACTIONS.route_response_mode.result.case_id }}"
+    },
+    "depends_on": [
+      "route_response_mode"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.route_response_mode.result.valid == True && ACTIONS.route_response_mode.result.mode == \"case\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "load_target_ownership",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "context": "${{ ENV.workflow }}",
+        "plan": "${{ ACTIONS.acquire_response_claim.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "acquire_response_claim"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.acquire_response_claim.result.claim_acquired == True }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/load_target_ownership.py"
+  },
+  {
+    "ref": "manual_block_ip",
+    "description": "",
+    "action": "core.ssh.execute_command",
+    "args": {
+      "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T add ${{ ACTIONS.response_decision.result.source_ip }}",
+      "host": "192.168.1.146",
+      "host_key_checking": true,
+      "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+      "port": 22,
+      "timeout_seconds": 20,
+      "username": "admin"
+    },
+    "depends_on": [
+      "manual_evaluate_existing"
+    ],
+    "interaction": null,
+    "run_if": "${{ (ACTIONS.response_decision.result.mode == \"manual\" || ACTIONS.response_decision.result.mode == \"automatic\") && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.manual_evaluate_existing.result.should_mutate == True && ACTIONS.response_decision.result.action == \"block_ip\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 90,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "manual_check_existing",
+    "description": "",
+    "action": "core.ssh.execute_command",
+    "args": {
+      "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T show",
+      "host": "192.168.1.146",
+      "host_key_checking": true,
+      "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+      "port": 22,
+      "timeout_seconds": 20,
+      "username": "admin"
+    },
+    "depends_on": [
+      "load_target_ownership"
+    ],
+    "interaction": null,
+    "run_if": "${{ (ACTIONS.response_decision.result.mode == \"manual\" || ACTIONS.response_decision.result.mode == \"automatic\") && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.load_target_ownership.result != None }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 90,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "manual_evaluate_existing",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "before": "${{ ACTIONS.manual_check_existing.result || None }}",
+        "plan": "${{ ACTIONS.acquire_response_claim.result }}",
+        "state": "${{ ACTIONS.load_target_ownership.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "manual_check_existing",
+      "manual_check_existing.error"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/manual_evaluate_existing.py"
+  },
+  {
+    "ref": "manual_readback",
+    "description": "",
+    "action": "core.ssh.execute_command",
+    "args": {
+      "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T show",
+      "host": "192.168.1.146",
+      "host_key_checking": true,
+      "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+      "port": 22,
+      "timeout_seconds": 20,
+      "username": "admin"
+    },
+    "depends_on": [
+      "manual_block_ip",
+      "manual_unblock_ip"
+    ],
+    "interaction": null,
+    "run_if": "${{ (ACTIONS.response_decision.result.mode == \"manual\" || ACTIONS.response_decision.result.mode == \"automatic\") && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.manual_evaluate_existing.result.should_mutate == True }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 90,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "manual_unblock_ip",
+    "description": "",
+    "action": "core.ssh.execute_command",
+    "args": {
+      "command": "/sbin/pfctl -t SOAR_BLOCK_SRC -T delete ${{ ACTIONS.response_decision.result.source_ip }}",
+      "host": "192.168.1.146",
+      "host_key_checking": true,
+      "host_public_key": "<PFSENSE_PINNED_SSH_PUBLIC_KEY>",
+      "port": 22,
+      "timeout_seconds": 20,
+      "username": "admin"
+    },
+    "depends_on": [
+      "manual_evaluate_existing"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.response_decision.result.mode == \"manual\" && ACTIONS.response_decision.result.execution_enabled == True && ACTIONS.acquire_response_claim.result.claim_acquired == True && ACTIONS.manual_evaluate_existing.result.should_mutate == True && ACTIONS.response_decision.result.action == \"unblock_ip\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 90,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "manual_validate_ip",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "request": "${{ ACTIONS.route_response_mode.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "route_response_mode"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.route_response_mode.result.valid == True && ACTIONS.route_response_mode.result.mode == \"manual\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/manual_validate_ip.py"
+  },
+  {
+    "ref": "manual_verify_block",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "mutation": "${{ (ACTIONS.manual_block_ip.result || None) if ACTIONS.response_decision.result.action == \"block_ip\" else (ACTIONS.manual_unblock_ip.result || None) }}",
+        "plan": "${{ ACTIONS.response_decision.result }}",
+        "readback": "${{ ACTIONS.manual_readback.result || None }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "manual_block_ip.error",
+      "manual_readback",
+      "manual_readback.error",
+      "manual_unblock_ip.error"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/manual_verify_block.py"
+  },
+  {
+    "ref": "plan_case_response",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "case": "${{ ACTIONS.get_incident_case.result || None }}",
+        "request": "${{ ACTIONS.route_response_mode.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "get_incident_case",
+      "get_incident_case.error"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/plan_case_response.py"
+  },
+  {
+    "ref": "prepare_automatic",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "context": "${{ ENV.workflow }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "route_response_mode"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.route_response_mode.result.valid == True && ACTIONS.route_response_mode.result.mode == \"automatic\" }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/prepare_automatic.py"
+  },
+  {
+    "ref": "prepare_case_response_record",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "plan": "${{ ACTIONS.acquire_response_claim.result }}",
+        "verification": "${{ ACTIONS.manual_verify_block.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "manual_verify_block"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/prepare_case_response_record.py"
+  },
+  {
+    "ref": "prepare_non_mutating_outcome",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "evaluation": "${{ ACTIONS.manual_evaluate_existing.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "manual_evaluate_existing"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.manual_evaluate_existing.result.should_mutate == False }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/prepare_non_mutating_outcome.py"
+  },
+  {
+    "ref": "record_response_outcome",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "context": "${{ ENV.workflow }}",
+        "outcome": "${{ ACTIONS.manual_verify_block.result if ACTIONS.manual_evaluate_existing.result.should_mutate else ACTIONS.prepare_non_mutating_outcome.result }}",
+        "plan": "${{ ACTIONS.acquire_response_claim.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "manual_verify_block",
+      "prepare_non_mutating_outcome"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/record_response_outcome.py"
+  },
+  {
+    "ref": "reject_invalid_request",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "request": "${{ ACTIONS.route_response_mode.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "route_response_mode"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.route_response_mode.result.valid == False }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/reject_invalid_request.py"
+  },
+  {
+    "ref": "response_decision",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "context": "${{ ENV.workflow }}",
+        "plan": "${{ ACTIONS.reject_invalid_request.result if ACTIONS.route_response_mode.result.valid == False else (ACTIONS.manual_validate_ip.result if ACTIONS.route_response_mode.result.mode == \"manual\" else (ACTIONS.plan_case_response.result if ACTIONS.route_response_mode.result.mode == \"case\" else (ACTIONS.automatic_no_search.result if ACTIONS.prepare_automatic.result.search_allowed == False else (ACTIONS.automatic_no_candidate.result if ACTIONS.select_automatic_case.result.status != \"AUTO_SEARCH\" else ACTIONS.evaluate_automatic_policy.result)))) }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "automatic_no_candidate",
+      "automatic_no_search",
+      "evaluate_automatic_policy",
+      "manual_validate_ip",
+      "plan_case_response",
+      "reject_invalid_request"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/response_decision.py"
+  },
+  {
+    "ref": "route_response_mode",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "request": "${{ TRIGGER }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/route_response_mode.py"
+  },
+  {
+    "ref": "search_automatic_cases",
+    "description": "",
+    "action": "core.cases.search_cases",
+    "args": {
+      "limit": 10,
+      "order_by": "updated_at",
+      "paginate": true,
+      "sort": "desc",
+      "status": [
+        "new",
+        "in_progress"
+      ],
+      "updated_after": "${{ ACTIONS.prepare_automatic.result.since }}"
+    },
+    "depends_on": [
+      "prepare_automatic"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.prepare_automatic.result.search_allowed == True }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false
+  },
+  {
+    "ref": "select_automatic_case",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "cases": "${{ ACTIONS.search_automatic_cases.result || None }}",
+        "scope": "${{ ACTIONS.prepare_automatic.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "search_automatic_cases",
+      "search_automatic_cases.error"
+    ],
+    "interaction": null,
+    "run_if": null,
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "any",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/select_automatic_case.py"
+  },
+  {
+    "ref": "update_automatic_case",
+    "description": "",
+    "action": "core.script.run_python",
+    "args": {
+      "allow_network": false,
+      "inputs": {
+        "context": "${{ ENV.workflow }}",
+        "plan": "${{ ACTIONS.acquire_response_claim.result }}",
+        "result": "${{ ACTIONS.record_response_outcome.result }}"
+      },
+      "timeout_seconds": 20
+    },
+    "depends_on": [
+      "record_response_outcome"
+    ],
+    "interaction": null,
+    "run_if": "${{ ACTIONS.acquire_response_claim.result.mode == \"automatic\" && ACTIONS.record_response_outcome.result.status == \"BLOCKED\" && ACTIONS.record_response_outcome.result.verified == True && ACTIONS.record_response_outcome.result.claim_released == True }}",
+    "for_each": null,
+    "retry_policy": {
+      "max_attempts": 1,
+      "timeout": 30,
+      "retry_until": null
+    },
+    "start_delay": 0,
+    "wait_until": null,
+    "join_strategy": "all",
+    "environment": null,
+    "mask_output": false,
+    "script_file": "python/update_automatic_case.py"
+  }
+]

@@ -1,0 +1,15 @@
+{
+  "app": "search",
+  "owner": "example-analyst",
+  "sid": "<REDACTED_SAVED_ALERT_SID>",
+  "results_link": "https://splunk.example.invalid/app/search/search",
+  "search_name": "CMD String Command",
+  "result": {
+    "dest": "workstation.example.invalid",
+    "user": "LAB\\example-user",
+    "firstTime": "2026-01-01T00:00:00",
+    "lastTime": "2026-01-01T00:00:00",
+    "parent_process_exec": "WmiPrvSE.exe",
+    "process": "<REDACTED_COMMAND_LINE>"
+  }
+}

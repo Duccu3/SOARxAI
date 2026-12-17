@@ -1,6 +1,6 @@
 # Cài đặt và cấu hình Splunk Enterprise
 
-Phiên bản trong báo cáo: 10.0.2. Máy SIEM: 192.168.1.129 (mô hình thực nghiệm chương 3).
+Phiên bản trong báo cáo: 10.0.2. Máy SIEM: 192.168.1.129.
 
 1. Tải gói Splunk Enterprise 10.0.2 từ trang chính thức, cài đặt trên Ubuntu.
 2. Chạy Splunk bằng tài khoản dịch vụ phù hợp, khởi tạo và cấu hình tự khởi động.
@@ -9,8 +9,6 @@ Phiên bản trong báo cáo: 10.0.2. Máy SIEM: 192.168.1.129 (mô hình thực
 5. Kiểm tra dữ liệu đến từ endpoint; sau đó tạo saved alerts tại Search & Reporting và cấu hình Webhook Alert Action trỏ đến workflow tương ứng.
 
 Tài liệu chính thức: https://help.splunk.com/en/splunk-enterprise
-Rule tham khảo: [06-detection-rules](../06-detection-rules/).
-Không lưu URL webhook thật trong kho mã.
 
 ## Hình ảnh minh họa
 

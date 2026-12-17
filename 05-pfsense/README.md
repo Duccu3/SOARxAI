@@ -1,4 +1,4 @@
-# Cấu hình pfSense cho KB3
+# Cấu hình pfSense
 
 | Thành phần | Địa chỉ lab |
 |---|---|

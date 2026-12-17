@@ -8,10 +8,6 @@ Mô hình đã dùng: `gemini-3.5-flash-lite`. KB1 và KB2 sử dụng `core.htt
 - Tạo ngữ cảnh tối thiểu, dùng system instruction và JSON Schema để giới hạn định dạng đầu ra. Parser kiểm tra HTTP thành công, candidate hợp lệ và JSON; validator kiểm tra trường phân loại, confidence, severity, evidence, MITRE và khuyến nghị.
 - Decision Logic xác định ưu tiên cuối cùng. Case được tạo trước khi gọi AI, cập nhật sau khi kiểm tra kết quả. Khuyến nghị có tác động cần chuyên viên xác minh; AI không trực tiếp điều khiển firewall.
 
-## Prompt và schema thực tế từ export
 
-| Kịch bản | Prompt | JSON Schema |
-|---|---|---|
-| KB1 | [Prompt](../07-workflows/kb1-password-spraying/prompts/) | [Schema](../07-workflows/kb1-password-spraying/schemas/gemini-response.schema.json) |
-| KB2 | [Prompt](../07-workflows/kb2-multi-alert-correlation/prompts/) | [Schema](../07-workflows/kb2-multi-alert-correlation/schemas/gemini-response.schema.json) |
+
 

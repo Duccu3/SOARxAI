@@ -42,13 +42,3 @@ Mô hình kết hợp Splunk Enterprise (SIEM), Tracecat (SOAR), Gemini (LLM) v�
 
 ![Mô hình thực nghiệm KB3](docs/mo-hinh-kb3.png)
 
-Xem [kết quả và hình ảnh](08-experiments/). Automatic Block đã được thử nghiệm trên v5 với hồ sơ mô phỏng; bản phân phối v6 tắt cả hai chính sách tự động và schedule. Không sử dụng Human Approval tích hợp của Enterprise; người vận hành thực hiện Manual Run hoặc quản trị chính sách giới hạn trong lab.
-
-## Lưu ý khi sử dụng
-
-- Gói workflow được xuất từ Tracecat MCP; các ID, địa chỉ IP và credential reference cần đối chiếu trước khi nhập vào workspace khác. Bản xuất KB1 không phải snapshot v4 độc lập.
-- Không công bố API key, SSH private key, token, mật khẩu, `.env`, URL webhook đầy đủ hoặc dữ liệu xác thực. Mẫu payload được thay thế; ảnh minh chứng chọn lọc từ đồ án, không phải log raw mới thu thập.
-- Luật SPL tham chiếu từ kho Rule_SIEM-SOAR; chưa xác nhận giống từng byte với saved search cuối trên SIEM. Cấu hình cài đặt là tài liệu tái lập, không phải snapshot toàn bộ máy ảo.
-- Chỉ sử dụng trong môi trường thực nghiệm được phép. Không coi kết quả kiểm thử lab là đánh giá hiệu năng hay độ chính xác AI ở quy mô production.
-
-Nguồn và phạm vi export: [manifest.json](manifest.json). Kiểm tra tính toàn vẹn: [sha256.json](sha256.json).
